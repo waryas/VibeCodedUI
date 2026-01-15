@@ -1,0 +1,2404 @@
+#pragma once
+//
+// Ultra-Optimized D3D11 Drawing Library
+// Single draw call per frame with triple-buffered persistent mapping
+//
+// USAGE EXAMPLE:
+//   MinimalD3D11::Context draw;
+//   draw.Init(device, context, swapChain);  // Pass swap chain, RTV handled internally
+//
+//   while (running) {
+//       draw.BeginFrame();  // Clears screen, handles resize automatically
+//       draw.DrawRect(10, 10, 100, 50, Color(255, 0, 0));
+//       draw.DrawText("Hello", 50, 30, "Arial", 16, Color(255, 255, 255));
+//       draw.Flush();  // Single draw call
+//       swapChain->Present(1, 0);
+//   }
+//
+//   draw.Shutdown();
+//
+#define NTSTATUS LONG
+#include <d3dkmthk.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <stdint.h>
+#include <vector>
+#include <unordered_map>
+#include <string>
+#include <algorithm>
+#include <cmath>
+
+
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#undef DrawText
+
+// Dynamic D3DCompiler function pointer
+typedef HRESULT(WINAPI* pD3DCompile)(
+    LPCVOID pSrcData,
+    SIZE_T SrcDataSize,
+    LPCSTR pSourceName,
+    const D3D_SHADER_MACRO* pDefines,
+    ID3DInclude* pInclude,
+    LPCSTR pEntrypoint,
+    LPCSTR pTarget,
+    UINT Flags1,
+    UINT Flags2,
+    ID3DBlob** ppCode,
+    ID3DBlob** ppErrorMsgs
+    );
+
+namespace MinimalD3D11 {
+
+    // ============================================================================
+    // PUBLIC API
+    // ============================================================================
+
+    // Math constants (pre-calculated for zero runtime overhead)
+    constexpr float PI = 3.14159265359f;
+    constexpr float PI_2 = 1.57079632679f;  // PI/2
+    constexpr float PI_3_2 = 4.71238898038f;  // 3*PI/2
+    constexpr float TAU = 6.28318530718f;  // 2*PI
+
+    enum class TextAlign {
+        Left,
+        Center,
+        Right
+    };
+
+    struct Color {
+        uint8_t r, g, b, a;
+        constexpr Color() : r(0), g(0), b(0), a(255) {}
+        constexpr Color(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) : r(r), g(g), b(b), a(a) {}
+        constexpr Color(uint32_t rgba) : r((rgba >> 16) & 0xFF), g((rgba >> 8) & 0xFF), b(rgba & 0xFF), a((rgba >> 24) & 0xFF) {}
+        // B8G8R8A8_UNORM: memory layout is B,G,R,A
+        // Pack inline for zero function call overhead
+        constexpr uint32_t Pack() const { return (b) | (g << 8) | (r << 16) | (a << 24); }
+    };
+
+    class Context {
+    public:
+        // Initialize with D3D11 device and swap chain (manages RTV internally)
+        bool Init(ID3D11Device* device, ID3D11DeviceContext* context, IDXGISwapChain* swapChain);
+        void Shutdown();
+
+        // Call at the start of each frame (clears screen, sets up RTV)
+        void BeginFrame(Color clearColor = Color(0, 0, 0, 0));
+
+        // Enable/disable text antialiasing (default: off for performance)
+        void SetTextAntialiasing(bool enabled) { if (m_textAA != enabled) { m_textAA = enabled; m_textAADirty = true; } }
+
+        // Enable/disable shape antialiasing (default: on for quality)
+        void SetShapeAntialiasing(bool enabled) { m_shapeAA = enabled; }
+
+        // Shape drawing
+        void DrawRect(float x, float y, float w, float h, Color color);
+        void DrawRectOutline(float x, float y, float w, float h, float thickness, Color color);
+        void DrawLine(float x0, float y0, float x1, float y1, float thickness, Color color);
+        void DrawCircle(float x, float y, float radius, Color color, int segments = 32);
+        void DrawCircleOutline(float x, float y, float radius, float thickness, Color color, int segments = 32);
+
+        // Text drawing - supports different fonts per character
+        void DrawTextA(const char* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);
+        void DrawTextW(const wchar_t* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);
+        void DrawText(const char* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);  // Alias for DrawTextA
+
+        // Measure text width (useful for alignment calculations)
+        float MeasureText(const char* text, const char* fontName, int fontSize, float outlineThickness = 0.0f);
+
+        // Draw text with fixed character spacing (for monospace editors with mixed-width chars like emojis)
+        void DrawTextMonospace(const char* text, float x, float y, const char* fontName, int fontSize, float charWidth, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f);
+
+        // Extended API additions (1-9)
+        void DrawRoundedRect(float x, float y, float w, float h, float radius, Color color);
+        void DrawRoundedRectOutline(float x, float y, float w, float h, float radius, float thickness, Color color);
+        void DrawTriangle(float x0, float y0, float x1, float y1, float x2, float y2, Color color);
+        void DrawTriangleOutline(float x0, float y0, float x1, float y1, float x2, float y2, float thickness, Color color);
+        void DrawPolygon(float centerX, float centerY, float radius, int sides, Color color);
+        void DrawPolygonOutline(float centerX, float centerY, float radius, int sides, float thickness, Color color);
+        void DrawPie(float x, float y, float radius, float startAngle, float endAngle, Color color, int segments = 32);
+        void DrawArc(float x, float y, float radius, float startAngle, float endAngle, float thickness, Color color, int segments = 32);
+        void DrawBezierCurve(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, float thickness, Color color, int segments = 32);
+        void DrawRectGradient(float x, float y, float w, float h, Color topColor, Color bottomColor);
+        void DrawRectGradientH(float x, float y, float w, float h, Color leftColor, Color rightColor);
+        void DrawRectShadow(float x, float y, float w, float h, float radius, float offsetX, float offsetY, Color color);
+        void DrawLineDashed(float x0, float y0, float x1, float y1, float thickness, float dashLength, float gapLength, Color color);
+        void DrawTextMultiColor(const char* text, float x, float y, const char* fontName, int fontSize, const Color* colors, int colorCount, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);
+
+        // Submit all commands and draw - SINGLE DRAW CALL
+        void Flush();
+
+        // Scissor rect for clipping (call Flush() before changing scissor rect)
+        // DEPRECATED: Use PushClipRect/PopClipRect instead for stacked clipping
+        void SetScissorRect(float x, float y, float w, float h);
+        void ClearScissorRect();
+
+        // Stacked clip rects (GPU-accelerated, no Flush needed, supports nesting)
+        // Max 15 clip rects per frame (index 0 = no clipping)
+        void PushClipRect(float x, float y, float w, float h);
+        void PopClipRect();
+        void ClearClipStack();  // Reset to no clipping (also done automatically in BeginFrame)
+        int GetClipStackDepth() const { return m_clipStackDepth; }
+
+        // Get current vertex buffer usage percentage (0.0 to 100.0)
+        float GetVertexUsagePercent() const;
+
+        // Get raw vertex count from last completed frame
+        uint32_t GetLastFrameVertexCount() const { return m_completedFrameVertexCount; }
+
+        // Get current screen dimensions
+        float GetScreenWidth() const { return m_screenWidth; }
+        float GetScreenHeight() const { return m_screenHeight; }
+
+    private:
+        // UNIFIED VERTEX FORMAT - used for both shapes and text
+        struct UnifiedVertex {
+            float x, y;           // Screen-space position
+            float u, v;           // UV coordinates (0,0 for shapes, atlas coords for text)
+            uint32_t color;       // BGRA packed text/shape color
+            uint32_t outlineColor; // BGRA packed outline color (only used for text)
+            uint32_t params;      // [8 bits: primitive type][4 bits: clip index][20 bits: reserved]
+        };
+
+        // Max clip rects in stack (index 0 = no clipping, 1-15 = active clips)
+        static constexpr int MAX_CLIP_RECTS = 16;
+
+        // Triple-buffered frame context for persistent mapping
+        struct FrameContext {
+            ID3D11Buffer* vertexBuffer;      // 2MB DYNAMIC buffer
+            UnifiedVertex* persistentMap;    // CPU-visible pointer (NEVER unmapped)
+            ID3D11Query* fence;              // GPU completion query
+            uint32_t writeOffset;            // Current write position (in vertices)
+            bool gpuBusy;                    // Is GPU still using this buffer?
+        };
+
+        // Glyph key with outline thickness for pre-baked outlines
+        struct GlyphKey {
+            std::string fontName;
+            int fontSize;
+            uint32_t charCode;
+            int outlineThickness;  // Quantized to integer pixels
+
+            bool operator==(const GlyphKey& o) const {
+                return fontName == o.fontName && fontSize == o.fontSize &&
+                    charCode == o.charCode && outlineThickness == o.outlineThickness;
+            }
+        };
+
+        struct GlyphKeyHash {
+            size_t operator()(const GlyphKey& k) const {
+                size_t h1 = std::hash<std::string>()(k.fontName);
+                size_t h2 = std::hash<int>()(k.fontSize);
+                size_t h3 = std::hash<uint32_t>()(k.charCode);
+                size_t h4 = std::hash<int>()(k.outlineThickness);
+                return h1 ^ (h2 << 1) ^ (h3 << 2) ^ (h4 << 3);
+            }
+        };
+
+        struct GlyphInfo {
+            float u0, v0, u1, v1;  // UV coords in mega-atlas
+            float width, height;
+            float bearingX, bearingY;
+            float advanceX;
+        };
+
+        // Fast glyph cache for common case (same font/size/outline)
+        // Uses integer key: charCode only, when font params match cached values
+        struct FastGlyphCache {
+            std::string cachedFontName;
+            int cachedFontSize = 0;
+            int cachedOutline = 0;
+            GlyphInfo* glyphTable[128] = {};  // ASCII fast path
+
+            void Invalidate() {
+                cachedFontSize = 0;
+                memset(glyphTable, 0, sizeof(glyphTable));
+            }
+        };
+
+        // Simple shelf rect packer for atlas
+        struct RectPacker {
+            int width, height;
+            int currentX, currentY, currentRowHeight;
+
+            RectPacker(int w, int h) : width(w), height(h), currentX(2), currentY(2), currentRowHeight(0) {}
+
+            bool Pack(int w, int h, int& outX, int& outY) {
+                // Try current row
+                if (currentX + w + 2 > width) {
+                    // Move to next row
+                    currentX = 2;
+                    currentY += currentRowHeight + 4;
+                    currentRowHeight = 0;
+                }
+
+                if (currentY + h + 2 > height) {
+                    return false;  // Out of space
+                }
+
+                outX = currentX;
+                outY = currentY;
+                currentX += w + 4;
+                currentRowHeight = (std::max)(currentRowHeight, h);
+                return true;
+            }
+        };
+
+        // Mega-atlas for all fonts
+        struct MegaAtlas {
+            ID3D11Texture2D* texture = nullptr;
+            ID3D11ShaderResourceView* srv = nullptr;
+            std::vector<uint8_t> cpuData;  // CPU-side copy for dynamic updates
+            RectPacker packer;
+            std::unordered_map<GlyphKey, GlyphInfo, GlyphKeyHash> glyphs;
+            int atlasSize;
+            bool needsUpload = false;
+
+            MegaAtlas() : packer(2048, 2048), atlasSize(2048) {  // 2048x2048 = 8MB (R8G8)
+                // Pre-allocate and zero-initialize atlas data
+                // Note: resize() with value param may double-init; use resize() + memset for clarity
+                cpuData.resize(atlasSize * atlasSize * 2);
+                memset(cpuData.data(), 0, cpuData.size());  // Explicit zero-init (required for GPU texture)
+            }
+        };
+
+        ID3D11Device* m_device = nullptr;
+        ID3D11DeviceContext* m_context = nullptr;
+        IDXGISwapChain* m_swapChain = nullptr;
+        ID3D11RenderTargetView* m_rtv = nullptr;
+
+        // Triple-buffered unified vertex buffers
+        FrameContext m_frames[3];
+        uint32_t m_currentFrame = 0;
+        uint32_t m_completedFrameVertexCount = 0;   // Total vertex count from last completed Flush()
+        static constexpr uint32_t MAX_VERTICES = 6 * 1024 * 1024 / sizeof(UnifiedVertex);  // 2MB buffer (~70k verts)
+
+        // Single mega-atlas for all text + fast ASCII cache
+        FastGlyphCache m_fastGlyphCache;
+        MegaAtlas m_atlas;
+
+        // Unified shaders (single VS/PS pair for everything)
+        ID3D11VertexShader* m_unifiedVS = nullptr;
+        ID3D11PixelShader* m_unifiedPS = nullptr;
+        ID3D11InputLayout* m_unifiedLayout = nullptr;
+
+        ID3D11Buffer* m_screenSizeCB = nullptr;
+
+        // Immutable pipeline state (set once at Init)
+        ID3D11BlendState* m_blendState = nullptr;
+        ID3D11RasterizerState* m_rasterizerState = nullptr;
+        ID3D11RasterizerState* m_rasterizerStateScissor = nullptr;
+        ID3D11DepthStencilState* m_depthStencilState = nullptr;
+        ID3D11SamplerState* m_samplerState = nullptr;
+        ID3D11SamplerState* m_samplerStateAA = nullptr;
+
+        // Screen size
+        float m_screenWidth = 1920.0f;
+        float m_screenHeight = 1080.0f;
+        bool m_cbDirty = true;
+        bool m_textAA = false;
+        bool m_textAADirty = true;  // Track if sampler needs update
+        bool m_shapeAA = true;  // Enable SDF anti-aliasing for shapes by default
+        bool m_stateInitialized = false;
+
+        // Scissor state (legacy)
+        bool m_scissorEnabled = false;
+        D3D11_RECT m_scissorRect = {};
+
+        // Clip rect stack (GPU-accelerated)
+        // NOTE: For deferred rendering, we use a "stack" for nesting but allocate unique indices.
+        // This allows multiple independent clip regions (e.g., multiple windows) in the same frame.
+        struct ClipRect {
+            float x, y, w, h;  // In screen pixels
+        };
+        ClipRect m_clipRects[MAX_CLIP_RECTS];   // All clip rects for this frame (index 0 = no clipping)
+        int m_clipIndexStack[MAX_CLIP_RECTS];   // Stack of active clip indices for nesting
+        int m_clipStackDepth = 0;               // Current stack depth (for Push/Pop nesting)
+        int m_clipNextIndex = 1;                // Next available clip rect index (reset each frame)
+        ID3D11Buffer* m_clipRectsCB = nullptr;  // Constant buffer for clip rects
+        bool m_clipRectsDirty = true;           // Need to upload clip rects
+
+        // Pre-allocated buffer for DrawTextW UTF-8 conversion (avoids 4KB stack alloc per call)
+        char m_utf8ConvBuffer[4096];
+
+        // Internal methods
+        bool CreateShaders();
+        bool CreatePipelineState();
+        bool CreateBuffers();
+        bool CreateMegaAtlas();
+        bool CreateRenderTarget();  // Create/recreate RTV from swap chain
+        GlyphInfo* GetOrCreateGlyph(const char* fontName, int fontSize, uint32_t charCode, float outlineThickness);
+        void RasterizeGlyph(const GlyphKey& key, int& outWidth, int& outHeight, std::vector<uint8_t>& outData, ABC& outAbc, TEXTMETRICA& outTm);
+    };
+
+    // ============================================================================
+    // IMPLEMENTATION
+    // ============================================================================
+
+    // UNIFIED SHADER - handles both shapes and text in single pipeline
+    // With GPU-accelerated clip rect support (up to 16 stacked clip regions)
+    static const char* g_unifiedVS = R"(
+cbuffer ScreenSize : register(b0) {
+    float2 rcpScreenSize;  // Pre-computed reciprocal for faster multiply instead of divide
+    float2 padding;
+};
+
+struct VS_INPUT {
+    float2 pos : POSITION;
+    float2 uv : TEXCOORD0;
+    float4 color : COLOR0;
+    float4 outlineColor : COLOR1;
+    uint params : TEXCOORD1;  // [8 bits: primitive type][4 bits: clip index][20 bits: reserved]
+};
+
+struct VS_OUTPUT {
+    float4 pos : SV_POSITION;
+    float2 uv : TEXCOORD0;
+    float2 screenPos : TEXCOORD2;  // Screen-space position for clip testing
+    float4 color : COLOR0;
+    float4 outlineColor : COLOR1;
+    nointerpolation uint packedParams : TEXCOORD1;  // [primitiveType | clipIndex << 8]
+};
+
+VS_OUTPUT main(VS_INPUT input) {
+    VS_OUTPUT output;
+
+    // Optimized NDC conversion using pre-computed reciprocal (multiply is faster than divide)
+    float2 ndc = input.pos * rcpScreenSize * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    output.pos = float4(ndc, 0.0, 1.0);
+
+    output.screenPos = input.pos;  // Pass screen position for clip testing
+    output.uv = input.uv;
+    output.color = input.color;
+    output.outlineColor = input.outlineColor;
+
+    // Extract and pack: primitiveType (bits 0-7) and clipIndex (bits 8-11)
+    uint primitiveType = input.params & 0xFF;
+    uint clipIndex = (input.params >> 8) & 0xF;
+    output.packedParams = primitiveType | (clipIndex << 8);
+
+    return output;
+}
+)";
+
+    static const char* g_unifiedPS = R"(
+Texture2D megaAtlas : register(t0);
+SamplerState atlasSampler : register(s0);
+
+// Clip rects constant buffer: 16 float4s (x, y, w, h per rect)
+// Index 0 = no clipping (ignored), indices 1-15 = active clip rects
+cbuffer ClipRects : register(b1) {
+    float4 clipRects[16];  // .xy = position, .zw = size
+};
+
+struct PS_INPUT {
+    float4 pos : SV_POSITION;
+    float2 uv : TEXCOORD0;
+    float2 screenPos : TEXCOORD2;
+    float4 color : COLOR0;
+    float4 outlineColor : COLOR1;
+    nointerpolation uint packedParams : TEXCOORD1;
+};
+
+float4 main(PS_INPUT input) : SV_TARGET {
+    // Extract primitive type and clip index
+    uint primitiveType = input.packedParams & 0xFF;
+    uint clipIndex = (input.packedParams >> 8) & 0xF;
+
+    // GPU clip test (branch-free for index 0, single comparison otherwise)
+    // clipIndex 0 = no clipping, 1-15 = active clip rect
+    if (clipIndex > 0) {
+        float4 cr = clipRects[clipIndex];
+        // Discard if outside clip rect (x < left || x > right || y < top || y > bottom)
+        float2 minBound = cr.xy;
+        float2 maxBound = cr.xy + cr.zw;
+        if (input.screenPos.x < minBound.x || input.screenPos.x > maxBound.x ||
+            input.screenPos.y < minBound.y || input.screenPos.y > maxBound.y) {
+            discard;
+        }
+    }
+
+    // Optimized branch: GPU can predict this well since primitives are usually batched by type
+    if (primitiveType == 0) {
+        // Shape: Coverage-based anti-aliasing
+        // UV.x encodes distance: 0.0 = solid region, 1.0 = outer AA edge
+        // UV.y encodes AA enable flag (0 = no AA, >0 = AA enabled)
+        float dist = input.uv.x;
+        float aaEnabled = input.uv.y;
+
+        // No AA - return solid color
+        if (aaEnabled < 0.5) {
+            return input.color;
+        }
+
+        // AA enabled: crisp edge with ~1px smooth falloff
+        // dist 0.0-0.85 = fully solid, 0.85-1.0 = smooth fade
+
+        if (dist > 0.85) {
+            float alpha = smoothstep(1.0, 0.85, dist);
+            return input.color * float4(1, 1, 1, alpha);
+        }
+
+        return input.color;
+    }
+
+    // Text path: sample atlas and blend outline behind text
+    float2 alphas = megaAtlas.Sample(atlasSampler, input.uv).rg;
+    float outlineAlpha = alphas.r * 0.86;  // Reduce outline strength
+
+    // Sharpen text using sigmoid curve for solid cores + smooth edges
+    // The sigmoid pushes mid-grays toward solid, eliminating "fuzzy" appearance
+    // while the smoothstep blend preserves AA at actual glyph boundaries
+    float a = alphas.g;
+
+    // Apply sigmoid sharpening: 1/(1+exp(-k*(x-0.5)))
+    // k=8 gives good sharpness while preserving thin stroke smoothness
+    float sharpened = 1.0 / (1.0 + exp(-8.0 * (a - 0.5)));
+
+    // Smoothstep blend: preserve original AA near edges (wider range for thin strokes)
+    // This keeps the smooth anti-aliased boundary while sharpening the core
+    float blend = smoothstep(0.0, 0.2, a) * smoothstep(1.0, 0.8, a);
+    float textAlpha = lerp(sharpened, a, blend * 0.55);
+
+    // Early discard for transparent text pixels
+    clip((alphas.r + alphas.g) - 0.003);
+
+    // Blend outline behind text
+    return lerp(input.outlineColor * outlineAlpha, input.color, textAlpha);
+}
+)";
+
+
+
+    inline bool Context::Init(ID3D11Device* device, ID3D11DeviceContext* context, IDXGISwapChain* swapChain) {
+        m_device = device;
+        m_context = context;
+        m_swapChain = swapChain;
+
+        NTSTATUS status = D3DKMTSetProcessSchedulingPriorityClass((HANDLE)-1, D3DKMT_SCHEDULINGPRIORITYCLASS_REALTIME);
+        if (status == 0) {
+            printf("priority set to high\n");
+        }
+        else {
+            MessageBoxA(NULL, "SCHEDULER PRIORITY FAILED", "FAIL", MB_ICONWARNING);
+        }
+
+        if (!CreateRenderTarget()) return false;
+        if (!CreateShaders()) return false;
+        if (!CreatePipelineState()) return false;
+        if (!CreateBuffers()) return false;
+        if (!CreateMegaAtlas()) return false;
+
+        m_cbDirty = true;  // Ensure constant buffer is uploaded on first frame
+        return true;
+    }
+
+    inline bool Context::CreateRenderTarget() {
+        // Release existing RTV if any
+        if (m_rtv) {
+            m_rtv->Release();
+            m_rtv = nullptr;
+        }
+
+        // Get back buffer from swap chain
+        ID3D11Texture2D* backBuffer = nullptr;
+        HRESULT hr = m_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&backBuffer);
+        if (FAILED(hr)) return false;
+
+        // Get backbuffer dimensions
+        D3D11_TEXTURE2D_DESC desc;
+        backBuffer->GetDesc(&desc);
+        m_screenWidth = (float)desc.Width;
+        m_screenHeight = (float)desc.Height;
+
+        // Create RTV
+        hr = m_device->CreateRenderTargetView(backBuffer, nullptr, &m_rtv);
+        backBuffer->Release();
+
+        if (FAILED(hr)) return false;
+
+        m_cbDirty = true;  // Screen size changed
+        m_stateInitialized = false;  // Force state re-initialization
+
+        return true;
+    }
+
+    inline void Context::BeginFrame(Color clearColor) {
+        // Recreate RTV if needed (handles resize automatically)
+        DXGI_SWAP_CHAIN_DESC desc;
+        m_swapChain->GetDesc(&desc);
+        if (m_screenWidth != (float)desc.BufferDesc.Width || m_screenHeight != (float)desc.BufferDesc.Height) {
+            CreateRenderTarget();
+        }
+
+        // Reset clip rect allocation for new frame
+        // Index 0 = no clipping, indices 1-15 available for this frame
+        m_clipStackDepth = 0;
+        m_clipNextIndex = 1;
+
+        // Clear screen
+        float clear[4] = { clearColor.r / 255.0f, clearColor.g / 255.0f, clearColor.b / 255.0f, clearColor.a / 255.0f };
+        m_context->ClearRenderTargetView(m_rtv, clear);
+
+        // Set RTV
+        m_context->OMSetRenderTargets(1, &m_rtv, nullptr);
+    }
+
+    inline void Context::Shutdown() {
+        // Unmap and release triple buffers
+        for (int i = 0; i < 3; i++) {
+            if (m_frames[i].persistentMap && m_frames[i].vertexBuffer) {
+                m_context->Unmap(m_frames[i].vertexBuffer, 0);
+                m_frames[i].persistentMap = nullptr;
+            }
+            if (m_frames[i].vertexBuffer) m_frames[i].vertexBuffer->Release();
+            if (m_frames[i].fence) m_frames[i].fence->Release();
+        }
+
+        if (m_rtv) m_rtv->Release();
+        if (m_atlas.texture) m_atlas.texture->Release();
+        if (m_atlas.srv) m_atlas.srv->Release();
+
+        if (m_unifiedVS) m_unifiedVS->Release();
+        if (m_unifiedPS) m_unifiedPS->Release();
+        if (m_unifiedLayout) m_unifiedLayout->Release();
+        if (m_screenSizeCB) m_screenSizeCB->Release();
+        if (m_clipRectsCB) m_clipRectsCB->Release();
+        if (m_blendState) m_blendState->Release();
+        if (m_rasterizerState) m_rasterizerState->Release();
+        if (m_rasterizerStateScissor) m_rasterizerStateScissor->Release();
+        if (m_depthStencilState) m_depthStencilState->Release();
+        if (m_samplerState) m_samplerState->Release();
+        if (m_samplerStateAA) m_samplerStateAA->Release();
+    }
+
+    inline bool Context::CreateShaders() {
+#define D3DCOMPILE_DEBUG                                (1 << 0)
+#define D3DCOMPILE_SKIP_VALIDATION                      (1 << 1)
+#define D3DCOMPILE_SKIP_OPTIMIZATION                    (1 << 2)
+#define D3DCOMPILE_PACK_MATRIX_ROW_MAJOR                (1 << 3)
+#define D3DCOMPILE_PACK_MATRIX_COLUMN_MAJOR             (1 << 4)
+#define D3DCOMPILE_PARTIAL_PRECISION                    (1 << 5)
+#define D3DCOMPILE_FORCE_VS_SOFTWARE_NO_OPT             (1 << 6)
+#define D3DCOMPILE_FORCE_PS_SOFTWARE_NO_OPT             (1 << 7)
+#define D3DCOMPILE_NO_PRESHADER                         (1 << 8)
+#define D3DCOMPILE_AVOID_FLOW_CONTROL                   (1 << 9)
+#define D3DCOMPILE_PREFER_FLOW_CONTROL                  (1 << 10)
+#define D3DCOMPILE_ENABLE_STRICTNESS                    (1 << 11)
+#define D3DCOMPILE_ENABLE_BACKWARDS_COMPATIBILITY       (1 << 12)
+#define D3DCOMPILE_IEEE_STRICTNESS                      (1 << 13)
+#define D3DCOMPILE_OPTIMIZATION_LEVEL0                  (1 << 14)
+#define D3DCOMPILE_OPTIMIZATION_LEVEL1                  0
+#define D3DCOMPILE_OPTIMIZATION_LEVEL2                  ((1 << 14) | (1 << 15))
+#define D3DCOMPILE_OPTIMIZATION_LEVEL3                  (1 << 15)
+#define D3DCOMPILE_RESERVED16                           (1 << 16)
+#define D3DCOMPILE_RESERVED17                           (1 << 17)
+#define D3DCOMPILE_WARNINGS_ARE_ERRORS                  (1 << 18)
+#define D3DCOMPILE_RESOURCES_MAY_ALIAS                  (1 << 19)
+#define D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES   (1 << 20)
+#define D3DCOMPILE_ALL_RESOURCES_BOUND                  (1 << 21)
+        // Load D3DCompiler DLL dynamically
+        HMODULE hD3DCompiler = LoadLibraryA("d3dcompiler_47.dll");
+        if (!hD3DCompiler) {
+            printf("FAILED to load d3dcompiler_47.dll (error: %lu)\n", GetLastError());
+            Sleep(2000);
+            return false;
+        }
+
+        pD3DCompile D3DCompile = (pD3DCompile)GetProcAddress(hD3DCompiler, "D3DCompile");
+        if (!D3DCompile) {
+            printf("FAILED to get D3DCompile function pointer (error: %lu)\n", GetLastError());
+            Sleep(2000);
+            FreeLibrary(hD3DCompiler);
+            return false;
+        }
+
+        UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
+        ID3DBlob* vsBlob = nullptr;
+        ID3DBlob* psBlob = nullptr;
+        ID3DBlob* errorBlob = nullptr;
+
+        // Compile unified vertex shader
+        HRESULT hr = D3DCompile(g_unifiedVS, strlen(g_unifiedVS), nullptr, nullptr, nullptr, "main", "vs_5_0", flags, 0, &vsBlob, &errorBlob);
+        if (FAILED(hr)) {
+            printf("FAILED to compile vertex shader (HRESULT: 0x%08lX)\n", hr);
+            if (errorBlob) {
+                printf("Error message: %s\n", (char*)errorBlob->GetBufferPointer());
+                errorBlob->Release();
+            }
+            Sleep(2000);
+            FreeLibrary(hD3DCompiler);
+            return false;
+        }
+
+        // Compile unified pixel shader
+        hr = D3DCompile(g_unifiedPS, strlen(g_unifiedPS), nullptr, nullptr, nullptr, "main", "ps_5_0", flags, 0, &psBlob, &errorBlob);
+        if (FAILED(hr)) {
+            printf("FAILED to compile pixel shader (HRESULT: 0x%08lX)\n", hr);
+            if (errorBlob) {
+                printf("Error message: %s\n", (char*)errorBlob->GetBufferPointer());
+                errorBlob->Release();
+            }
+            Sleep(2000);
+            vsBlob->Release();
+            FreeLibrary(hD3DCompiler);
+            return false;
+        }
+
+
+        // Create vertex shader
+
+        hr = m_device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_unifiedVS);
+        if (FAILED(hr)) {
+            printf("FAILED CreateVertexShader (HRESULT: 0x%08lX)\n", hr);
+            Sleep(2000);
+            vsBlob->Release();
+            psBlob->Release();
+            return false;
+        }
+
+
+        hr = m_device->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &m_unifiedPS);
+        if (FAILED(hr)) {
+            printf("FAILED CreatePixelShader (HRESULT: 0x%08lX)\n", hr);
+            Sleep(2000);
+            vsBlob->Release();
+            psBlob->Release();
+            return false;
+        }
+
+        // Create unified input layout
+        D3D11_INPUT_ELEMENT_DESC layout[] = {
+            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 0, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 16, D3D11_INPUT_PER_VERTEX_DATA, 0},
+            {"COLOR", 1, DXGI_FORMAT_B8G8R8A8_UNORM, 0, 20, D3D11_INPUT_PER_VERTEX_DATA, 0},  // Outline color
+            {"TEXCOORD", 1, DXGI_FORMAT_R32_UINT, 0, 24, D3D11_INPUT_PER_VERTEX_DATA, 0},
+        };
+        m_device->CreateInputLayout(layout, 5, vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), &m_unifiedLayout);
+
+        vsBlob->Release();
+        psBlob->Release();
+
+        return true;
+    }
+
+    inline bool Context::CreatePipelineState() {
+        // Blend state for alpha blending
+        D3D11_BLEND_DESC blendDesc = {};
+        blendDesc.RenderTarget[0].BlendEnable = TRUE;
+        blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
+        blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        m_device->CreateBlendState(&blendDesc, &m_blendState);
+
+        // Rasterizer state (no scissor)
+        D3D11_RASTERIZER_DESC rastDesc = {};
+        rastDesc.FillMode = D3D11_FILL_SOLID;
+        rastDesc.CullMode = D3D11_CULL_NONE;
+        rastDesc.ScissorEnable = FALSE;
+        rastDesc.MultisampleEnable = FALSE;
+        rastDesc.AntialiasedLineEnable = FALSE;
+        m_device->CreateRasterizerState(&rastDesc, &m_rasterizerState);
+
+        // Rasterizer state with scissor enabled
+        rastDesc.ScissorEnable = TRUE;
+        m_device->CreateRasterizerState(&rastDesc, &m_rasterizerStateScissor);
+
+        // Depth stencil state (disabled)
+        D3D11_DEPTH_STENCIL_DESC dsDesc = {};
+        dsDesc.DepthEnable = FALSE;
+        dsDesc.StencilEnable = FALSE;
+        m_device->CreateDepthStencilState(&dsDesc, &m_depthStencilState);
+
+        // Sampler state - point filtering (no AA)
+        D3D11_SAMPLER_DESC sampDesc = {};
+        sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+        sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+        m_device->CreateSamplerState(&sampDesc, &m_samplerState);
+
+        // Antialiased sampler state - linear filtering
+        sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        m_device->CreateSamplerState(&sampDesc, &m_samplerStateAA);
+
+        // Screen size constant buffer (b0)
+        D3D11_BUFFER_DESC cbDesc = {};
+        cbDesc.ByteWidth = 16;
+        cbDesc.Usage = D3D11_USAGE_DYNAMIC;
+        cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        m_device->CreateBuffer(&cbDesc, nullptr, &m_screenSizeCB);
+
+        // Clip rects constant buffer (b1) - 16 float4s = 256 bytes
+        cbDesc.ByteWidth = MAX_CLIP_RECTS * 16;  // 16 * sizeof(float4)
+        m_device->CreateBuffer(&cbDesc, nullptr, &m_clipRectsCB);
+
+        // Initialize clip rects with "no clipping" default
+        memset(m_clipRects, 0, sizeof(m_clipRects));
+        memset(m_clipIndexStack, 0, sizeof(m_clipIndexStack));
+        m_clipStackDepth = 0;
+        m_clipNextIndex = 1;
+        m_clipRectsDirty = true;
+
+        return true;
+    }
+
+    inline bool Context::CreateBuffers() {
+        // Create triple-buffered vertex buffers with persistent mapping
+        for (int i = 0; i < 3; i++) {
+            D3D11_BUFFER_DESC desc = {};
+            desc.ByteWidth = MAX_VERTICES * sizeof(UnifiedVertex);  // 2MB per buffer
+            desc.Usage = D3D11_USAGE_DYNAMIC;
+            desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+            if (FAILED(m_device->CreateBuffer(&desc, nullptr, &m_frames[i].vertexBuffer))) return false;
+
+            // Persistent map with NO_OVERWRITE initially
+            D3D11_MAPPED_SUBRESOURCE mapped;
+            if (FAILED(m_context->Map(m_frames[i].vertexBuffer, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mapped))) return false;
+            m_frames[i].persistentMap = (UnifiedVertex*)mapped.pData;
+            m_frames[i].writeOffset = 0;
+            m_frames[i].gpuBusy = false;
+
+            // Create completion fence (D3D11_QUERY_EVENT)
+            D3D11_QUERY_DESC queryDesc = {};
+            queryDesc.Query = D3D11_QUERY_EVENT;
+            if (FAILED(m_device->CreateQuery(&queryDesc, &m_frames[i].fence))) return false;
+        }
+
+        return true;
+    }
+
+    inline bool Context::CreateMegaAtlas() {
+        // Create 2048x2048 R8G8_UNORM mega-atlas texture (8MB)
+        D3D11_TEXTURE2D_DESC texDesc = {};
+        texDesc.Width = m_atlas.atlasSize;
+        texDesc.Height = m_atlas.atlasSize;
+        texDesc.MipLevels = 1;
+        texDesc.ArraySize = 1;
+        texDesc.Format = DXGI_FORMAT_R8G8_UNORM;  // R=outline alpha, G=text alpha
+        texDesc.SampleDesc.Count = 1;
+        texDesc.Usage = D3D11_USAGE_DYNAMIC;  // Dynamic for updates
+        texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        texDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+        D3D11_SUBRESOURCE_DATA initData = {};
+        initData.pSysMem = m_atlas.cpuData.data();
+        initData.SysMemPitch = m_atlas.atlasSize * 2;  // R8G8 = 2 bytes per pixel
+
+        if (FAILED(m_device->CreateTexture2D(&texDesc, &initData, &m_atlas.texture))) return false;
+        if (FAILED(m_device->CreateShaderResourceView(m_atlas.texture, nullptr, &m_atlas.srv))) return false;
+
+        return true;
+    }
+
+    inline void Context::RasterizeGlyph(const GlyphKey& key, int& outWidth, int& outHeight, std::vector<uint8_t>& outData, ABC& outAbc, TEXTMETRICA& outTm) {
+        // Use GDI to rasterize glyph with optional outline (Windows only)
+        HDC hdc = CreateCompatibleDC(nullptr);
+
+        const int supersample = 4;  // 4x supersampling for quality
+
+        // Convert font name to wide string for UTF-8 support
+        wchar_t fontNameW[128];
+        MultiByteToWideChar(CP_UTF8, 0, key.fontName.c_str(), -1, fontNameW, 128);
+
+        // Create font with ClearType + TrueType hinting for superior quality
+        // OUT_TT_ONLY_PRECIS forces TrueType rendering with proper grid-fitting for sharper small text
+        HFONT hFont = CreateFontW(key.fontSize * supersample, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fontNameW);
+        SelectObject(hdc, hFont);
+
+        // Get character dimensions and metrics
+        // Handle surrogate pairs for characters > 0xFFFF (emojis, etc.)
+        wchar_t chBuf[3] = {0};
+        int chLen = 1;
+        if (key.charCode > 0xFFFF) {
+            // Encode as UTF-16 surrogate pair
+            uint32_t cp = key.charCode - 0x10000;
+            chBuf[0] = (wchar_t)(0xD800 + (cp >> 10));      // High surrogate
+            chBuf[1] = (wchar_t)(0xDC00 + (cp & 0x3FF));    // Low surrogate
+            chLen = 2;
+        } else {
+            chBuf[0] = (wchar_t)key.charCode;
+        }
+
+        GetCharABCWidthsW(hdc, chBuf[0], chBuf[0], &outAbc);
+        GetTextMetricsA(hdc, &outTm);
+
+        SIZE size;
+        GetTextExtentPoint32W(hdc, chBuf, chLen, &size);
+
+        // Simple approach: use GDI's reported size plus padding for outline
+        int renderWidth = size.cx + key.outlineThickness * 2 * supersample;
+        int renderHeight = size.cy + key.outlineThickness * 2 * supersample;
+
+        // Create bitmap
+        BITMAPINFO bmi = {};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = renderWidth;
+        bmi.bmiHeader.biHeight = -renderHeight;  // Top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        uint8_t* bits = nullptr;
+        HBITMAP hbm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, (void**)&bits, nullptr, 0);
+        SelectObject(hdc, hbm);
+
+        SetBkColor(hdc, RGB(0, 0, 0));
+        SetTextColor(hdc, RGB(255, 255, 255));
+        SetTextAlign(hdc, TA_LEFT | TA_TOP);
+
+        // Render glyph centered with outline padding
+        int renderX = key.outlineThickness * supersample;
+        int renderY = key.outlineThickness * supersample;
+        TextOutW(hdc, renderX, renderY, chBuf, chLen);
+
+        // Extract grayscale data for text using luminance (avoids ClearType color fringing)
+        // ClearType renders RGB subpixels differently; luminance gives neutral grayscale
+        std::vector<uint8_t> textData(renderWidth * renderHeight);
+        for (int i = 0; i < renderWidth * renderHeight; i++) {
+            // BGRA format: bits[0]=B, bits[1]=G, bits[2]=R
+            // Luminance weights: 0.299*R + 0.587*G + 0.114*B (BT.601)
+            // Using integer math: (77*R + 150*G + 29*B) >> 8
+            uint8_t b = bits[i * 4 + 0];
+            uint8_t g = bits[i * 4 + 1];
+            uint8_t r = bits[i * 4 + 2];
+            textData[i] = (uint8_t)((77 * r + 150 * g + 29 * b) >> 8);
+        }
+
+        // Generate outline channel if needed using separable dilation (O(w*h*r) instead of O(w*h*r²))
+        // Two-pass approach: horizontal max, then vertical max
+        std::vector<uint8_t> outlineData(renderWidth * renderHeight, 0);
+        if (key.outlineThickness > 0) {
+            int dilateRadius = key.outlineThickness * supersample;
+
+            // Temporary buffer for horizontal pass
+            std::vector<uint8_t> tempData(renderWidth * renderHeight, 0);
+
+            // Pass 1: Horizontal maximum filter
+            for (int y = 0; y < renderHeight; y++) {
+                for (int x = 0; x < renderWidth; x++) {
+                    uint8_t maxVal = 0;
+                    int xStart = (std::max)(0, x - dilateRadius);
+                    int xEnd = (std::min)(renderWidth - 1, x + dilateRadius);
+                    for (int sx = xStart; sx <= xEnd; sx++) {
+                        maxVal = (std::max)(maxVal, textData[y * renderWidth + sx]);
+                    }
+                    tempData[y * renderWidth + x] = maxVal;
+                }
+            }
+
+            // Pass 2: Vertical maximum filter (produces rectangular dilation)
+            for (int y = 0; y < renderHeight; y++) {
+                int yStart = (std::max)(0, y - dilateRadius);
+                int yEnd = (std::min)(renderHeight - 1, y + dilateRadius);
+                for (int x = 0; x < renderWidth; x++) {
+                    uint8_t maxVal = 0;
+                    for (int sy = yStart; sy <= yEnd; sy++) {
+                        maxVal = (std::max)(maxVal, tempData[sy * renderWidth + x]);
+                    }
+                    outlineData[y * renderWidth + x] = maxVal;
+                }
+            }
+
+            // Note: This produces a rectangular (diamond-ish) dilation rather than circular.
+            // For text outlines this is visually acceptable and much faster.
+            // True circular dilation would need distance transform (EDT) which is more complex.
+        }
+
+        // Downsample to final resolution with dual channels (R=outline, G=text)
+        // Use gamma-correct blending to match DirectWrite's text weight
+        outWidth = renderWidth / supersample;
+        outHeight = renderHeight / supersample;
+        outData.resize(outWidth * outHeight * 2);  // 2 bytes per pixel
+
+        // Precompute gamma LUTs for fast conversion (gamma 2.2)
+        // sRGB to linear: x^2.2, linear to sRGB: x^(1/2.2)
+        // Using static LUTs - computed once, reused across all glyphs
+        static float srgbToLinear[256] = { 0 };
+        static float linearToSrgb[256] = { 0 };
+        static bool lutsInitialized = false;
+        if (!lutsInitialized) {
+            const float gamma = 2.2f;
+            const float invGamma = 1.0f / gamma;
+            for (int i = 0; i < 256; i++) {
+                float v = i / 255.0f;
+                srgbToLinear[i] = powf(v, gamma);
+                // For inverse: map linear [0,1] scaled to [0,255] back to sRGB
+                linearToSrgb[i] = powf(v, invGamma);
+            }
+            lutsInitialized = true;
+        }
+
+        // Scale factor for accumulating 16 samples (4x4 supersampling)
+        const float invSampleCount = 1.0f / (supersample * supersample);
+
+        for (int y = 0; y < outHeight; y++) {
+            for (int x = 0; x < outWidth; x++) {
+                float textSum = 0.0f;
+                float outlineSum = 0.0f;
+
+                // Gamma-correct averaging using LUT (convert to linear, average, convert back)
+                for (int dy = 0; dy < supersample; dy++) {
+                    for (int dx = 0; dx < supersample; dx++) {
+                        int idx = (y * supersample + dy) * renderWidth + (x * supersample + dx);
+                        textSum += srgbToLinear[textData[idx]];
+                        outlineSum += srgbToLinear[outlineData[idx]];
+                    }
+                }
+
+                // Average in linear space, then convert back to sRGB via LUT approximation
+                textSum *= invSampleCount;
+                outlineSum *= invSampleCount;
+
+                // Convert back to sRGB: clamp to [0,1], scale to [0,255], use inverse LUT
+                int textIdx = (int)(textSum * 255.0f + 0.5f);
+                int outlineIdx = (int)(outlineSum * 255.0f + 0.5f);
+                textIdx = textIdx < 0 ? 0 : (textIdx > 255 ? 255 : textIdx);
+                outlineIdx = outlineIdx < 0 ? 0 : (outlineIdx > 255 ? 255 : outlineIdx);
+
+                int pixelIdx = (y * outWidth + x) * 2;
+                outData[pixelIdx + 0] = (uint8_t)(linearToSrgb[outlineIdx] * 255.0f + 0.5f);  // R = outline
+                outData[pixelIdx + 1] = (uint8_t)(linearToSrgb[textIdx] * 255.0f + 0.5f);     // G = text
+            }
+        }
+
+        // Cleanup
+        DeleteObject(hFont);
+        DeleteObject(hbm);
+        DeleteDC(hdc);
+    }
+
+    // Check if codepoint is an emoji or symbol that needs special font
+    inline bool IsEmojiCodepoint(uint32_t cp) {
+        // Common emoji ranges
+        if (cp >= 0x1F600 && cp <= 0x1F64F) return true;  // Emoticons
+        if (cp >= 0x1F300 && cp <= 0x1F5FF) return true;  // Misc Symbols and Pictographs
+        if (cp >= 0x1F680 && cp <= 0x1F6FF) return true;  // Transport and Map
+        if (cp >= 0x1F700 && cp <= 0x1F77F) return true;  // Alchemical Symbols
+        if (cp >= 0x1F780 && cp <= 0x1F7FF) return true;  // Geometric Shapes Extended
+        if (cp >= 0x1F800 && cp <= 0x1F8FF) return true;  // Supplemental Arrows-C
+        if (cp >= 0x1F900 && cp <= 0x1F9FF) return true;  // Supplemental Symbols and Pictographs
+        if (cp >= 0x1FA00 && cp <= 0x1FA6F) return true;  // Chess Symbols
+        if (cp >= 0x1FA70 && cp <= 0x1FAFF) return true;  // Symbols and Pictographs Extended-A
+        if (cp >= 0x2600 && cp <= 0x26FF) return true;    // Misc symbols
+        if (cp >= 0x2700 && cp <= 0x27BF) return true;    // Dingbats
+        if (cp >= 0x231A && cp <= 0x231B) return true;    // Watch, Hourglass
+        if (cp >= 0x23E9 && cp <= 0x23F3) return true;    // Media control symbols
+        if (cp >= 0x23F8 && cp <= 0x23FA) return true;    // More media controls
+        if (cp >= 0x25AA && cp <= 0x25AB) return true;    // Squares
+        if (cp >= 0x25B6 && cp <= 0x25C0) return true;    // Triangles
+        if (cp >= 0x25FB && cp <= 0x25FE) return true;    // More squares
+        if (cp >= 0x2614 && cp <= 0x2615) return true;    // Umbrella, Hot beverage
+        if (cp >= 0x2648 && cp <= 0x2653) return true;    // Zodiac
+        if (cp >= 0x267F && cp <= 0x267F) return true;    // Wheelchair
+        if (cp >= 0x2693 && cp <= 0x2693) return true;    // Anchor
+        if (cp >= 0x26A1 && cp <= 0x26A1) return true;    // High voltage
+        if (cp >= 0x26AA && cp <= 0x26AB) return true;    // Circles
+        if (cp >= 0x26BD && cp <= 0x26BE) return true;    // Soccer, Baseball
+        if (cp >= 0x26C4 && cp <= 0x26C5) return true;    // Snowman, Sun
+        if (cp >= 0x26CE && cp <= 0x26CE) return true;    // Ophiuchus
+        if (cp >= 0x26D4 && cp <= 0x26D4) return true;    // No entry
+        if (cp >= 0x26EA && cp <= 0x26EA) return true;    // Church
+        if (cp >= 0x26F2 && cp <= 0x26F3) return true;    // Fountain, Golf
+        if (cp >= 0x26F5 && cp <= 0x26F5) return true;    // Sailboat
+        if (cp >= 0x26FA && cp <= 0x26FA) return true;    // Tent
+        if (cp >= 0x26FD && cp <= 0x26FD) return true;    // Fuel pump
+        if (cp >= 0x2702 && cp <= 0x2702) return true;    // Scissors
+        if (cp >= 0x2705 && cp <= 0x2705) return true;    // Check mark
+        if (cp >= 0x2708 && cp <= 0x270D) return true;    // Airplane to Writing hand
+        if (cp >= 0x270F && cp <= 0x270F) return true;    // Pencil
+        if (cp >= 0x2712 && cp <= 0x2712) return true;    // Black nib
+        if (cp >= 0x2714 && cp <= 0x2714) return true;    // Check mark
+        if (cp >= 0x2716 && cp <= 0x2716) return true;    // X mark
+        if (cp >= 0x271D && cp <= 0x271D) return true;    // Latin cross
+        if (cp >= 0x2721 && cp <= 0x2721) return true;    // Star of David
+        if (cp >= 0x2728 && cp <= 0x2728) return true;    // Sparkles
+        if (cp >= 0x2733 && cp <= 0x2734) return true;    // Eight spoked asterisk
+        if (cp >= 0x2744 && cp <= 0x2744) return true;    // Snowflake
+        if (cp >= 0x2747 && cp <= 0x2747) return true;    // Sparkle
+        if (cp >= 0x274C && cp <= 0x274C) return true;    // Cross mark
+        if (cp >= 0x274E && cp <= 0x274E) return true;    // Cross mark
+        if (cp >= 0x2753 && cp <= 0x2755) return true;    // Question marks
+        if (cp >= 0x2757 && cp <= 0x2757) return true;    // Exclamation mark
+        if (cp >= 0x2763 && cp <= 0x2764) return true;    // Heart exclamation, Heart
+        if (cp >= 0x2795 && cp <= 0x2797) return true;    // Plus, Minus, Divide
+        if (cp >= 0x27A1 && cp <= 0x27A1) return true;    // Right arrow
+        if (cp >= 0x27B0 && cp <= 0x27B0) return true;    // Curly loop
+        if (cp >= 0x27BF && cp <= 0x27BF) return true;    // Double curly loop
+        if (cp >= 0x2934 && cp <= 0x2935) return true;    // Arrows
+        if (cp >= 0x2B05 && cp <= 0x2B07) return true;    // Arrows
+        if (cp >= 0x2B1B && cp <= 0x2B1C) return true;    // Squares
+        if (cp >= 0x2B50 && cp <= 0x2B50) return true;    // Star
+        if (cp >= 0x2B55 && cp <= 0x2B55) return true;    // Circle
+        if (cp >= 0x3030 && cp <= 0x3030) return true;    // Wavy dash
+        if (cp >= 0x303D && cp <= 0x303D) return true;    // Part alternation mark
+        if (cp >= 0x3297 && cp <= 0x3297) return true;    // Circled Ideograph Congratulation
+        if (cp >= 0x3299 && cp <= 0x3299) return true;    // Circled Ideograph Secret
+        return false;
+    }
+
+    inline Context::GlyphInfo* Context::GetOrCreateGlyph(const char* fontName, int fontSize, uint32_t charCode, float outlineThickness) {
+        // Check if this is an emoji that needs special font
+        bool isEmoji = IsEmojiCodepoint(charCode);
+        const char* effectiveFont = isEmoji ? "Segoe UI Emoji" : fontName;
+
+        // Quantize outline thickness to reduce cache size
+        int quantizedOutline = (int)(outlineThickness + 0.5f);
+
+        // FAST PATH: Check ASCII cache if font params match (avoids string allocation/hashing)
+        // Note: ASCII chars never use emoji font, so we can use fontName directly
+        if (charCode < 128) {
+            FastGlyphCache& fc = m_fastGlyphCache;
+            if (fc.cachedFontSize == fontSize && fc.cachedOutline == quantizedOutline &&
+                fc.cachedFontName == fontName) {
+                GlyphInfo* cached = fc.glyphTable[charCode];
+                if (cached) return cached;  // Ultra-fast cache hit
+            } else {
+                // Font params changed - invalidate fast cache
+                fc.cachedFontName = fontName;
+                fc.cachedFontSize = fontSize;
+                fc.cachedOutline = quantizedOutline;
+                memset(fc.glyphTable, 0, sizeof(fc.glyphTable));
+            }
+        }
+
+        // Use effective font (emoji font for emoji codepoints) in the cache key
+        GlyphKey key = { effectiveFont, fontSize, charCode, quantizedOutline };
+
+        auto it = m_atlas.glyphs.find(key);
+        if (it != m_atlas.glyphs.end()) {
+            // Populate fast cache for ASCII
+            if (charCode < 128) {
+                m_fastGlyphCache.glyphTable[charCode] = &it->second;
+            }
+            return &it->second;  // Cache hit
+        }
+
+        // Cache miss: rasterize and add to atlas
+        int glyphWidth, glyphHeight;
+        std::vector<uint8_t> glyphData;
+        ABC abc;
+        TEXTMETRICA tm;
+        RasterizeGlyph(key, glyphWidth, glyphHeight, glyphData, abc, tm);
+
+        // Pack into atlas
+        int atlasX, atlasY;
+        if (!m_atlas.packer.Pack(glyphWidth, glyphHeight, atlasX, atlasY)) {
+            return nullptr;  // Atlas full (shouldn't happen with 8192x8192)
+        }
+
+        // Copy to CPU atlas data (R8G8 format - 2 bytes per pixel)
+        for (int y = 0; y < glyphHeight; y++) {
+            for (int x = 0; x < glyphWidth; x++) {
+                int atlasIdx = ((atlasY + y) * m_atlas.atlasSize + (atlasX + x)) * 2;
+                int glyphIdx = (y * glyphWidth + x) * 2;
+                m_atlas.cpuData[atlasIdx + 0] = glyphData[glyphIdx + 0];  // R = outline
+                m_atlas.cpuData[atlasIdx + 1] = glyphData[glyphIdx + 1];  // G = text
+            }
+        }
+        m_atlas.needsUpload = true;
+
+        // Store glyph info (we already have abc and tm from above)
+        GlyphInfo glyph;
+        glyph.u0 = (float)atlasX / m_atlas.atlasSize;
+        glyph.v0 = (float)atlasY / m_atlas.atlasSize;
+        glyph.u1 = (float)(atlasX + glyphWidth) / m_atlas.atlasSize;
+        glyph.v1 = (float)(atlasY + glyphHeight) / m_atlas.atlasSize;
+        glyph.width = (float)glyphWidth;
+        glyph.height = (float)glyphHeight;
+
+        // Simple metrics that work correctly:
+        // bearingX: always negative outline thickness (bitmap starts left of cursor)
+        // bearingY: baseline to top of bitmap
+        // advanceX: full width of rendered bitmap (don't subtract outline padding to prevent overlap)
+
+        glyph.bearingX = -(float)key.outlineThickness;
+        glyph.bearingY = (float)tm.tmAscent + (float)key.outlineThickness;
+        glyph.advanceX = (float)glyphWidth;  // Use full width for normal chars
+
+        m_atlas.glyphs[key] = glyph;
+        GlyphInfo* result = &m_atlas.glyphs[key];
+
+        // Populate fast cache for ASCII
+        if (charCode < 128) {
+            m_fastGlyphCache.glyphTable[charCode] = result;
+        }
+
+        return result;
+    }
+
+    // ============================================================================
+    // DRAWING FUNCTIONS - Write UnifiedVertex directly to persistent mapped buffer
+    // ============================================================================
+
+    // Helper: Pack primitive type (0=shape, 1=text) with current clip rect index
+    // Format: [8 bits: primitive type][4 bits: clip index][20 bits: reserved]
+    // Uses the current active clip index from the stack (0 if no clip active)
+    #define PACK_PARAMS(primType) ((primType) | ((uint32_t)(m_clipStackDepth > 0 ? m_clipIndexStack[m_clipStackDepth - 1] : 0) << 8))
+
+    __forceinline void Context::DrawRect(float x, float y, float w, float h, Color color) {
+        FrameContext& frame = m_frames[m_currentFrame];
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;  // Overflow check
+
+        UnifiedVertex* __restrict v = frame.persistentMap + frame.writeOffset;
+        const uint32_t c = color.Pack();
+        const uint32_t params = PACK_PARAMS(0);  // Shape primitive with clip index
+
+        // Pre-compute corners (compiler may not optimize repeated x+w, y+h)
+        const float x1 = x + w;
+        const float y1 = y + h;
+
+        // Write 6 vertices (2 triangles) for rectangle - no AA for filled rects
+        v[0] = { x,  y,  0, 0, c, 0, params };
+        v[1] = { x1, y,  0, 0, c, 0, params };
+        v[2] = { x1, y1, 0, 0, c, 0, params };
+        v[3] = { x,  y,  0, 0, c, 0, params };
+        v[4] = { x1, y1, 0, 0, c, 0, params };
+        v[5] = { x,  y1, 0, 0, c, 0, params };
+
+        frame.writeOffset += 6;
+    }
+
+    inline void Context::DrawRectOutline(float x, float y, float w, float h, float thickness, Color color) {
+        DrawRect(x, y, w, thickness, color);                      // Top
+        DrawRect(x, y + h - thickness, w, thickness, color);      // Bottom
+        DrawRect(x, y, thickness, h, color);                      // Left
+        DrawRect(x + w - thickness, y, thickness, h, color);      // Right
+    }
+
+    __forceinline void Context::DrawLine(float x0, float y0, float x1, float y1, float thickness, Color color) {
+        const float dx = x1 - x0;
+        const float dy = y1 - y0;
+        const float lenSq = dx * dx + dy * dy;
+        if (lenSq < 0.000001f) return;
+
+        // Fast reciprocal length using rsqrt intrinsic when available
+        const float rcpLen = 1.0f / sqrtf(lenSq);
+        float nx = -dy * rcpLen;
+        float ny = dx * rcpLen;
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(0);  // Shape primitive with clip index
+        float aaFlag = m_shapeAA ? 1.0f : 0.0f;
+
+        if (m_shapeAA && thickness > 1.5f) {
+            // Coverage-based AA for thick lines: solid core + AA fringes on both sides
+            if (frame.writeOffset + 18 > MAX_VERTICES) return;
+
+            const float aaBorder = 1.0f;
+            float halfThickness = thickness * 0.5f;
+            float outerHalf = halfThickness + aaBorder;
+            const float solidDist = 0.0f;  // Fully opaque
+
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            // Top AA strip (2 tris) - fades from solid to transparent
+            v[0]  = { x0 + nx * halfThickness, y0 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[1]  = { x0 + nx * outerHalf, y0 + ny * outerHalf, 1.0f, aaFlag, c, 0, params };
+            v[2]  = { x1 + nx * outerHalf, y1 + ny * outerHalf, 1.0f, aaFlag, c, 0, params };
+            v[3]  = { x0 + nx * halfThickness, y0 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[4]  = { x1 + nx * outerHalf, y1 + ny * outerHalf, 1.0f, aaFlag, c, 0, params };
+            v[5]  = { x1 + nx * halfThickness, y1 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
+
+            // Solid middle quad (2 tris) - fully opaque
+            v[6]  = { x0 - nx * halfThickness, y0 - ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[7]  = { x0 + nx * halfThickness, y0 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[8]  = { x1 + nx * halfThickness, y1 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[9]  = { x0 - nx * halfThickness, y0 - ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[10] = { x1 + nx * halfThickness, y1 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[11] = { x1 - nx * halfThickness, y1 - ny * halfThickness, solidDist, aaFlag, c, 0, params };
+
+            // Bottom AA strip (2 tris) - fades from solid to transparent
+            v[12] = { x1 - nx * halfThickness, y1 - ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[13] = { x1 - nx * outerHalf, y1 - ny * outerHalf, 1.0f, aaFlag, c, 0, params };
+            v[14] = { x0 - nx * outerHalf, y0 - ny * outerHalf, 1.0f, aaFlag, c, 0, params };
+            v[15] = { x1 - nx * halfThickness, y1 - ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[16] = { x0 - nx * outerHalf, y0 - ny * outerHalf, 1.0f, aaFlag, c, 0, params };
+            v[17] = { x0 - nx * halfThickness, y0 - ny * halfThickness, solidDist, aaFlag, c, 0, params };
+
+            frame.writeOffset += 18;
+        } else if (m_shapeAA) {
+            // Thin line AA: use same 3-strip approach as thick lines for smooth edges
+            // This gives proper gradient from solid center to transparent edges
+            if (frame.writeOffset + 18 > MAX_VERTICES) return;
+
+            // For thin lines, use minimum 1px core + 0.75px AA fringe on each side
+            const float aaBorder = 0.75f;
+            float halfCore = thickness * 0.5f;
+            float halfOuter = halfCore + aaBorder;
+
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            // Top AA strip - fades from solid (center) to transparent (edge)
+            v[0]  = { x0 + nx * halfCore, y0 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[1]  = { x0 + nx * halfOuter, y0 + ny * halfOuter, 1.0f, aaFlag, c, 0, params };
+            v[2]  = { x1 + nx * halfOuter, y1 + ny * halfOuter, 1.0f, aaFlag, c, 0, params };
+            v[3]  = { x0 + nx * halfCore, y0 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[4]  = { x1 + nx * halfOuter, y1 + ny * halfOuter, 1.0f, aaFlag, c, 0, params };
+            v[5]  = { x1 + nx * halfCore, y1 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
+
+            // Solid center quad
+            v[6]  = { x0 - nx * halfCore, y0 - ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[7]  = { x0 + nx * halfCore, y0 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[8]  = { x1 + nx * halfCore, y1 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[9]  = { x0 - nx * halfCore, y0 - ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[10] = { x1 + nx * halfCore, y1 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[11] = { x1 - nx * halfCore, y1 - ny * halfCore, 0.0f, aaFlag, c, 0, params };
+
+            // Bottom AA strip - fades from solid (center) to transparent (edge)
+            v[12] = { x1 - nx * halfCore, y1 - ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[13] = { x1 - nx * halfOuter, y1 - ny * halfOuter, 1.0f, aaFlag, c, 0, params };
+            v[14] = { x0 - nx * halfOuter, y0 - ny * halfOuter, 1.0f, aaFlag, c, 0, params };
+            v[15] = { x1 - nx * halfCore, y1 - ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[16] = { x0 - nx * halfOuter, y0 - ny * halfOuter, 1.0f, aaFlag, c, 0, params };
+            v[17] = { x0 - nx * halfCore, y0 - ny * halfCore, 0.0f, aaFlag, c, 0, params };
+
+            frame.writeOffset += 18;
+        } else {
+            // No AA: Simple quad
+            if (frame.writeOffset + 6 > MAX_VERTICES) return;
+
+            float halfThickness = thickness * 0.5f;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            v[0] = { x0 + nx * halfThickness, y0 + ny * halfThickness, 1.0f, 0.0f, c, 0, params };
+            v[1] = { x1 + nx * halfThickness, y1 + ny * halfThickness, 1.0f, 0.0f, c, 0, params };
+            v[2] = { x1 - nx * halfThickness, y1 - ny * halfThickness, 1.0f, 0.0f, c, 0, params };
+            v[3] = { x0 + nx * halfThickness, y0 + ny * halfThickness, 1.0f, 0.0f, c, 0, params };
+            v[4] = { x1 - nx * halfThickness, y1 - ny * halfThickness, 1.0f, 0.0f, c, 0, params };
+            v[5] = { x0 - nx * halfThickness, y0 - ny * halfThickness, 1.0f, 0.0f, c, 0, params };
+
+            frame.writeOffset += 6;
+        }
+    }
+
+    inline void Context::DrawCircle(float x, float y, float radius, Color color, int segments) {
+        // Auto-calculate segments for smooth circles based on radius
+        if (segments == 32) {
+            float circumference = TAU * radius;
+            segments = (std::max)(24, (std::min)(96, (int)(circumference / 2.0f)));
+        }
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(0);
+        const float angleStep = TAU / segments;
+
+        if (m_shapeAA) {
+            // AA circle: solid core + thin 1px AA fringe at edge
+            const float aaBorder = 1.0f;
+            const float innerRadius = radius - aaBorder;
+
+            if (innerRadius <= 0) {
+                // Very small circle - just draw with edge AA
+                if (frame.writeOffset + segments * 3 > MAX_VERTICES) return;
+                UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+                for (int i = 0; i < segments; i++) {
+                    float a0 = i * angleStep;
+                    float a1 = (i + 1) * angleStep;
+                    v[0] = { x, y, 0.0f, 1.0f, c, 0, params };
+                    v[1] = { x + cosf(a0) * radius, y + sinf(a0) * radius, 1.0f, 1.0f, c, 0, params };
+                    v[2] = { x + cosf(a1) * radius, y + sinf(a1) * radius, 1.0f, 1.0f, c, 0, params };
+                    v += 3;
+                }
+                frame.writeOffset += segments * 3;
+                return;
+            }
+
+            // Solid inner circle + AA fringe ring
+            if (frame.writeOffset + segments * 9 > MAX_VERTICES) return;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < segments; i++) {
+                float a0 = i * angleStep;
+                float a1 = (i + 1) * angleStep;
+                float cos0 = cosf(a0), sin0 = sinf(a0);
+                float cos1 = cosf(a1), sin1 = sinf(a1);
+
+                // Solid inner triangle (no AA)
+                v[0] = { x, y, 0.0f, 0.0f, c, 0, params };
+                v[1] = { x + cos0 * innerRadius, y + sin0 * innerRadius, 0.0f, 0.0f, c, 0, params };
+                v[2] = { x + cos1 * innerRadius, y + sin1 * innerRadius, 0.0f, 0.0f, c, 0, params };
+
+                // AA fringe ring: inner edge solid (0.85), outer edge fades (1.0)
+                v[3] = { x + cos0 * innerRadius, y + sin0 * innerRadius, 0.85f, 1.0f, c, 0, params };
+                v[4] = { x + cos0 * radius, y + sin0 * radius, 1.0f, 1.0f, c, 0, params };
+                v[5] = { x + cos1 * innerRadius, y + sin1 * innerRadius, 0.85f, 1.0f, c, 0, params };
+
+                v[6] = { x + cos1 * innerRadius, y + sin1 * innerRadius, 0.85f, 1.0f, c, 0, params };
+                v[7] = { x + cos0 * radius, y + sin0 * radius, 1.0f, 1.0f, c, 0, params };
+                v[8] = { x + cos1 * radius, y + sin1 * radius, 1.0f, 1.0f, c, 0, params };
+
+                v += 9;
+            }
+            frame.writeOffset += segments * 9;
+        } else {
+            // No AA - simple triangle fan
+            if (frame.writeOffset + segments * 3 > MAX_VERTICES) return;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+            for (int i = 0; i < segments; i++) {
+                float a0 = i * angleStep;
+                float a1 = (i + 1) * angleStep;
+                v[0] = { x, y, 0.0f, 0.0f, c, 0, params };
+                v[1] = { x + cosf(a0) * radius, y + sinf(a0) * radius, 0.0f, 0.0f, c, 0, params };
+                v[2] = { x + cosf(a1) * radius, y + sinf(a1) * radius, 0.0f, 0.0f, c, 0, params };
+                v += 3;
+            }
+            frame.writeOffset += segments * 3;
+        }
+    }
+
+    inline void Context::DrawCircleOutline(float x, float y, float radius, float thickness, Color color, int segments) {
+        // Auto-calculate segments for smooth circles based on radius
+        if (segments == 32) {
+            float circumference = TAU * radius;
+            segments = (std::max)(24, (std::min)(96, (int)(circumference / 2.0f)));
+        }
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(0);
+        const float angleStep = TAU / segments;
+        float aaFlag = m_shapeAA ? 1.0f : 0.0f;
+
+        if (m_shapeAA && thickness > 1.5f) {
+            // Coverage-based AA for thick outlines: solid core + AA fringes
+            // Three layers: inner AA strip + solid middle ring + outer AA strip
+            if (frame.writeOffset + segments * 18 > MAX_VERTICES) return;
+
+            const float aaBorder = 1.0f;
+            const float innerRadius = radius - thickness * 0.5f;
+            const float outerRadius = radius + thickness * 0.5f;
+            const float innerAARadius = innerRadius - aaBorder;
+            const float outerAARadius = outerRadius + aaBorder;
+            const float solidDist = 0.0f;
+
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < segments; i++) {
+                float a0 = i * angleStep;
+                float a1 = (i + 1) * angleStep;
+                float cos0 = cosf(a0), sin0 = sinf(a0);
+                float cos1 = cosf(a1), sin1 = sinf(a1);
+
+                // Calculate all radii positions
+                float x0ia = x + cos0 * innerAARadius, y0ia = y + sin0 * innerAARadius;
+                float x1ia = x + cos1 * innerAARadius, y1ia = y + sin1 * innerAARadius;
+                float x0i = x + cos0 * innerRadius, y0i = y + sin0 * innerRadius;
+                float x1i = x + cos1 * innerRadius, y1i = y + sin1 * innerRadius;
+                float x0o = x + cos0 * outerRadius, y0o = y + sin0 * outerRadius;
+                float x1o = x + cos1 * outerRadius, y1o = y + sin1 * outerRadius;
+                float x0oa = x + cos0 * outerAARadius, y0oa = y + sin0 * outerAARadius;
+                float x1oa = x + cos1 * outerAARadius, y1oa = y + sin1 * outerAARadius;
+
+                // Inner AA strip - fades from transparent to solid
+                v[0] = { x0ia, y0ia, 1.0f, aaFlag, c, 0, params };
+                v[1] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
+                v[2] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
+                v[3] = { x0ia, y0ia, 1.0f, aaFlag, c, 0, params };
+                v[4] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
+                v[5] = { x1ia, y1ia, 1.0f, aaFlag, c, 0, params };
+
+                // Solid middle ring
+                v[6] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
+                v[7] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
+                v[8] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
+                v[9] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
+                v[10] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
+                v[11] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
+
+                // Outer AA strip - fades from solid to transparent
+                v[12] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
+                v[13] = { x0oa, y0oa, 1.0f, aaFlag, c, 0, params };
+                v[14] = { x1oa, y1oa, 1.0f, aaFlag, c, 0, params };
+                v[15] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
+                v[16] = { x1oa, y1oa, 1.0f, aaFlag, c, 0, params };
+                v[17] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
+
+                v += 18;
+            }
+            frame.writeOffset += segments * 18;
+        } else if (m_shapeAA) {
+            // Thin outline AA: use same 3-strip approach as thick outlines for smooth gradient edges
+            // This gives proper gradient from solid center to transparent edges (smooth/round look)
+            if (frame.writeOffset + segments * 18 > MAX_VERTICES) return;
+
+            // For thin outlines, use minimum 1px core + 0.75px AA fringe on each side
+            const float aaBorder = 0.75f;
+            float halfCore = thickness * 0.5f;
+            float halfOuter = halfCore + aaBorder;
+
+            const float innerAARadius = radius - halfOuter;   // Innermost edge (transparent)
+            const float innerRadius = radius - halfCore;       // Inner solid edge
+            const float outerRadius = radius + halfCore;       // Outer solid edge
+            const float outerAARadius = radius + halfOuter;   // Outermost edge (transparent)
+            const float solidDist = 0.0f;
+
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < segments; i++) {
+                float a0 = i * angleStep;
+                float a1 = (i + 1) * angleStep;
+                float cos0 = cosf(a0), sin0 = sinf(a0);
+                float cos1 = cosf(a1), sin1 = sinf(a1);
+
+                // Calculate all 4 radii positions for this segment
+                float x0ia = x + cos0 * innerAARadius, y0ia = y + sin0 * innerAARadius;
+                float x1ia = x + cos1 * innerAARadius, y1ia = y + sin1 * innerAARadius;
+                float x0i = x + cos0 * innerRadius, y0i = y + sin0 * innerRadius;
+                float x1i = x + cos1 * innerRadius, y1i = y + sin1 * innerRadius;
+                float x0o = x + cos0 * outerRadius, y0o = y + sin0 * outerRadius;
+                float x1o = x + cos1 * outerRadius, y1o = y + sin1 * outerRadius;
+                float x0oa = x + cos0 * outerAARadius, y0oa = y + sin0 * outerAARadius;
+                float x1oa = x + cos1 * outerAARadius, y1oa = y + sin1 * outerAARadius;
+
+                // Inner AA strip - fades from transparent to solid
+                v[0] = { x0ia, y0ia, 1.0f, aaFlag, c, 0, params };
+                v[1] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
+                v[2] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
+                v[3] = { x0ia, y0ia, 1.0f, aaFlag, c, 0, params };
+                v[4] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
+                v[5] = { x1ia, y1ia, 1.0f, aaFlag, c, 0, params };
+
+                // Solid middle ring
+                v[6] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
+                v[7] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
+                v[8] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
+                v[9] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
+                v[10] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
+                v[11] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
+
+                // Outer AA strip - fades from solid to transparent
+                v[12] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
+                v[13] = { x0oa, y0oa, 1.0f, aaFlag, c, 0, params };
+                v[14] = { x1oa, y1oa, 1.0f, aaFlag, c, 0, params };
+                v[15] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
+                v[16] = { x1oa, y1oa, 1.0f, aaFlag, c, 0, params };
+                v[17] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
+
+                v += 18;
+            }
+            frame.writeOffset += segments * 18;
+        } else {
+            // No AA: Simple ring
+            if (frame.writeOffset + segments * 6 > MAX_VERTICES) return;
+
+            const float innerRadius = radius - thickness * 0.5f;
+            const float outerRadius = radius + thickness * 0.5f;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < segments; i++) {
+                float a0 = i * angleStep;
+                float a1 = (i + 1) * angleStep;
+                float cos0 = cosf(a0), sin0 = sinf(a0);
+                float cos1 = cosf(a1), sin1 = sinf(a1);
+
+                float x0i = x + cos0 * innerRadius;
+                float y0i = y + sin0 * innerRadius;
+                float x1i = x + cos1 * innerRadius;
+                float y1i = y + sin1 * innerRadius;
+                float x0o = x + cos0 * outerRadius;
+                float y0o = y + sin0 * outerRadius;
+                float x1o = x + cos1 * outerRadius;
+                float y1o = y + sin1 * outerRadius;
+
+                v[0] = { x0i, y0i, 1.0f, 0.0f, c, 0, params };
+                v[1] = { x0o, y0o, 1.0f, 0.0f, c, 0, params };
+                v[2] = { x1o, y1o, 1.0f, 0.0f, c, 0, params };
+                v[3] = { x0i, y0i, 1.0f, 0.0f, c, 0, params };
+                v[4] = { x1o, y1o, 1.0f, 0.0f, c, 0, params };
+                v[5] = { x1i, y1i, 1.0f, 0.0f, c, 0, params };
+                v += 6;
+            }
+            frame.writeOffset += segments * 6;
+        }
+    }
+
+    // Helper: Decode one UTF-8 character and return code point + advance pointer
+    inline uint32_t DecodeUTF8(const char*& text) {
+        const uint8_t* p = (const uint8_t*)text;
+        uint32_t codepoint = 0;
+
+        if ((*p & 0x80) == 0) {
+            // 1-byte ASCII
+            codepoint = *p;
+            text += 1;
+        }
+        else if ((*p & 0xE0) == 0xC0) {
+            // 2-byte sequence
+            codepoint = ((*p & 0x1F) << 6) | (p[1] & 0x3F);
+            text += 2;
+        }
+        else if ((*p & 0xF0) == 0xE0) {
+            // 3-byte sequence
+            codepoint = ((*p & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
+            text += 3;
+        }
+        else if ((*p & 0xF8) == 0xF0) {
+            // 4-byte sequence
+            codepoint = ((*p & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
+            text += 4;
+        }
+        else {
+            // Invalid UTF-8, skip byte
+            codepoint = '?';
+            text += 1;
+        }
+        return codepoint;
+    }
+
+
+    inline float Context::MeasureText(const char* text, const char* fontName, int fontSize, float outlineThickness) {
+        if (!text || !*text) return 0.0f;
+
+        float width = 0.0f;
+        while (*text) {
+            uint32_t codepoint = DecodeUTF8(text);  // Properly decode UTF-8
+            GlyphInfo* glyph = GetOrCreateGlyph(fontName, fontSize, codepoint, outlineThickness);
+            if (glyph) {
+                width += glyph->advanceX;
+            }
+        }
+        return width;
+    }
+
+
+    inline void Context::DrawTextA(const char* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor, float outlineThickness, TextAlign align) {
+        if (!text || !*text) return;
+
+        // Calculate alignment offset
+        float startX = x;
+        if (align == TextAlign::Center) {
+            float textWidth = MeasureText(text, fontName, fontSize, outlineThickness);
+            startX = x - textWidth * 0.5f;
+        }
+        else if (align == TextAlign::Right) {
+            float textWidth = MeasureText(text, fontName, fontSize, outlineThickness);
+            startX = x - textWidth;
+        }
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        float cursorX = startX;
+        uint32_t c = color.Pack();
+        uint32_t oc = outlineColor.Pack();
+        uint32_t params = PACK_PARAMS(1);  // Text primitive with clip index
+
+        // Pixel-snap the baseline Y position for sharper text
+        // This ensures all glyphs on the same line align to pixel boundaries
+        float snappedY = floorf(y + 0.5f);
+
+        while (*text) {
+            uint32_t codepoint = DecodeUTF8(text);
+            GlyphInfo* glyph = GetOrCreateGlyph(fontName, fontSize, codepoint, outlineThickness);
+            if (!glyph) continue;
+
+            if (frame.writeOffset + 6 > MAX_VERTICES) break;
+
+            // Pixel-snap glyph position for maximum sharpness
+            // Round X to nearest pixel to prevent sub-pixel blur
+            float glyphX = floorf(cursorX + glyph->bearingX + 0.5f);
+            float glyphY = snappedY;
+            float x0 = glyphX;
+            float y0 = glyphY;
+            float x1 = glyphX + glyph->width;
+            float y1 = glyphY + glyph->height;
+
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            // Write 6 vertices (2 triangles) for this glyph quad
+            v[0] = { x0, y0, glyph->u0, glyph->v0, c, oc, params };
+            v[1] = { x1, y0, glyph->u1, glyph->v0, c, oc, params };
+            v[2] = { x1, y1, glyph->u1, glyph->v1, c, oc, params };
+            v[3] = { x0, y0, glyph->u0, glyph->v0, c, oc, params };
+            v[4] = { x1, y1, glyph->u1, glyph->v1, c, oc, params };
+            v[5] = { x0, y1, glyph->u0, glyph->v1, c, oc, params };
+
+            frame.writeOffset += 6;
+            cursorX += glyph->advanceX;
+        }
+    }
+
+    inline void Context::DrawTextW(const wchar_t* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor, float outlineThickness, TextAlign align) {
+        if (!text || !*text) return;
+
+        // Convert wchar_t to UTF-8 using pre-allocated member buffer (avoids stack allocation)
+        WideCharToMultiByte(CP_UTF8, 0, text, -1, m_utf8ConvBuffer, sizeof(m_utf8ConvBuffer), nullptr, nullptr);
+
+        // Call the UTF-8 version
+        DrawTextA(m_utf8ConvBuffer, x, y, fontName, fontSize, color, outlineColor, outlineThickness, align);
+    }
+
+    inline void Context::DrawText(const char* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor, float outlineThickness, TextAlign align) {
+        DrawTextA(text, x, y, fontName, fontSize, color, outlineColor, outlineThickness, align);
+    }
+
+    // Draw text with fixed character spacing - each codepoint advances by charWidth regardless of glyph size
+    inline void Context::DrawTextMonospace(const char* text, float x, float y, const char* fontName, int fontSize, float charWidth, Color color, Color outlineColor, float outlineThickness) {
+        if (!text || !*text) return;
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        float cursorX = x;
+        uint32_t c = color.Pack();
+        uint32_t oc = outlineColor.Pack();
+        uint32_t params = PACK_PARAMS(1);  // Text primitive with clip index
+
+        // Pixel-snap Y for sharper text
+        float snappedY = floorf(y + 0.5f);
+
+        while (*text) {
+            uint32_t codepoint = DecodeUTF8(text);
+            GlyphInfo* glyph = GetOrCreateGlyph(fontName, fontSize, codepoint, outlineThickness);
+            if (!glyph) {
+                cursorX += charWidth;  // Still advance even if glyph missing
+                continue;
+            }
+
+            if (frame.writeOffset + 6 > MAX_VERTICES) break;
+
+            // Center the glyph within the fixed-width cell if it's wider
+            float glyphOffset = 0.0f;
+            if (glyph->width > charWidth) {
+                // Glyph wider than cell - center it (will overlap neighbors slightly)
+                glyphOffset = (charWidth - glyph->width) * 0.5f;
+            }
+
+            // Pixel-snap X for maximum sharpness
+            float glyphX = floorf(cursorX + glyph->bearingX + glyphOffset + 0.5f);
+            float glyphY = snappedY;
+            float x0 = glyphX;
+            float y0 = glyphY;
+            float x1 = glyphX + glyph->width;
+            float y1 = glyphY + glyph->height;
+
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            v[0] = { x0, y0, glyph->u0, glyph->v0, c, oc, params };
+            v[1] = { x1, y0, glyph->u1, glyph->v0, c, oc, params };
+            v[2] = { x1, y1, glyph->u1, glyph->v1, c, oc, params };
+            v[3] = { x0, y0, glyph->u0, glyph->v0, c, oc, params };
+            v[4] = { x1, y1, glyph->u1, glyph->v1, c, oc, params };
+            v[5] = { x0, y1, glyph->u0, glyph->v1, c, oc, params };
+
+            frame.writeOffset += 6;
+            cursorX += charWidth;  // Always advance by fixed width
+        }
+    }
+
+    // ============================================================================
+    // EXTENDED API IMPLEMENTATIONS (1-9)
+    // ============================================================================
+
+    inline void Context::DrawRoundedRect(float x, float y, float w, float h, float radius, Color color) {
+        FrameContext& frame = m_frames[m_currentFrame];
+        const uint32_t c = color.Pack();
+        const uint32_t params = PACK_PARAMS(0);
+
+        // AA enabled for corner arcs (radial distance 0→1), rectangular sections have UV.x=0 so won't trigger AA
+        float aaFlag = m_shapeAA ? 1.0f : 0.0f;
+
+        // Clamp radius to half of smaller dimension
+        const float maxRadius = ((w < h) ? w : h) * 0.5f;
+        if (radius > maxRadius) radius = maxRadius;
+
+        // Strategy: Draw as a single mesh with no overlapping geometry
+        // Center quad + 4 edge quads + 4 corner fans
+
+        // 1. Center rectangle (non-overlapping)
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;
+        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+        v[0] = { x + radius, y + radius, 0, aaFlag, c, 0, params };
+        v[1] = { x + w - radius, y + radius, 0, aaFlag, c, 0, params };
+        v[2] = { x + w - radius, y + h - radius, 0, aaFlag, c, 0, params };
+        v[3] = { x + radius, y + radius, 0, aaFlag, c, 0, params };
+        v[4] = { x + w - radius, y + h - radius, 0, aaFlag, c, 0, params };
+        v[5] = { x + radius, y + h - radius, 0, aaFlag, c, 0, params };
+        frame.writeOffset += 6;
+
+        // 2. Top edge rectangle
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;
+        v = frame.persistentMap + frame.writeOffset;
+        v[0] = { x + radius, y, 0, aaFlag, c, 0, params };
+        v[1] = { x + w - radius, y, 0, aaFlag, c, 0, params };
+        v[2] = { x + w - radius, y + radius, 0, aaFlag, c, 0, params };
+        v[3] = { x + radius, y, 0, aaFlag, c, 0, params };
+        v[4] = { x + w - radius, y + radius, 0, aaFlag, c, 0, params };
+        v[5] = { x + radius, y + radius, 0, aaFlag, c, 0, params };
+        frame.writeOffset += 6;
+
+        // 3. Bottom edge rectangle
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;
+        v = frame.persistentMap + frame.writeOffset;
+        v[0] = { x + radius, y + h - radius, 0, aaFlag, c, 0, params };
+        v[1] = { x + w - radius, y + h - radius, 0, aaFlag, c, 0, params };
+        v[2] = { x + w - radius, y + h, 0, aaFlag, c, 0, params };
+        v[3] = { x + radius, y + h - radius, 0, aaFlag, c, 0, params };
+        v[4] = { x + w - radius, y + h, 0, aaFlag, c, 0, params };
+        v[5] = { x + radius, y + h, 0, aaFlag, c, 0, params };
+        frame.writeOffset += 6;
+
+        // 4. Left edge rectangle
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;
+        v = frame.persistentMap + frame.writeOffset;
+        v[0] = { x, y + radius, 0, aaFlag, c, 0, params };
+        v[1] = { x + radius, y + radius, 0, aaFlag, c, 0, params };
+        v[2] = { x + radius, y + h - radius, 0, aaFlag, c, 0, params };
+        v[3] = { x, y + radius, 0, aaFlag, c, 0, params };
+        v[4] = { x + radius, y + h - radius, 0, aaFlag, c, 0, params };
+        v[5] = { x, y + h - radius, 0, aaFlag, c, 0, params };
+        frame.writeOffset += 6;
+
+        // 5. Right edge rectangle
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;
+        v = frame.persistentMap + frame.writeOffset;
+        v[0] = { x + w - radius, y + radius, 0, aaFlag, c, 0, params };
+        v[1] = { x + w, y + radius, 0, aaFlag, c, 0, params };
+        v[2] = { x + w, y + h - radius, 0, aaFlag, c, 0, params };
+        v[3] = { x + w - radius, y + radius, 0, aaFlag, c, 0, params };
+        v[4] = { x + w, y + h - radius, 0, aaFlag, c, 0, params };
+        v[5] = { x + w - radius, y + h - radius, 0, aaFlag, c, 0, params };
+        frame.writeOffset += 6;
+
+        // 6. Draw 4 corner arcs with SDF AA
+        const int cornerSegments = 8;
+        const float angleStep = PI_2 / cornerSegments;
+
+        // Top-left corner
+        for (int i = 0; i < cornerSegments; i++) {
+            if (frame.writeOffset + 3 > MAX_VERTICES) return;
+            float a0 = PI + i * angleStep;
+            float a1 = PI + (i + 1) * angleStep;
+            v = frame.persistentMap + frame.writeOffset;
+            v[0] = { x + radius, y + radius, 0.0f, aaFlag, c, 0, params };
+            v[1] = { x + radius + cosf(a0) * radius, y + radius + sinf(a0) * radius, 1.0f, aaFlag, c, 0, params };
+            v[2] = { x + radius + cosf(a1) * radius, y + radius + sinf(a1) * radius, 1.0f, aaFlag, c, 0, params };
+            frame.writeOffset += 3;
+        }
+
+        // Top-right corner
+        for (int i = 0; i < cornerSegments; i++) {
+            if (frame.writeOffset + 3 > MAX_VERTICES) return;
+            float a0 = PI_3_2 + i * angleStep;
+            float a1 = PI_3_2 + (i + 1) * angleStep;
+            v = frame.persistentMap + frame.writeOffset;
+            v[0] = { x + w - radius, y + radius, 0.0f, aaFlag, c, 0, params };
+            v[1] = { x + w - radius + cosf(a0) * radius, y + radius + sinf(a0) * radius, 1.0f, aaFlag, c, 0, params };
+            v[2] = { x + w - radius + cosf(a1) * radius, y + radius + sinf(a1) * radius, 1.0f, aaFlag, c, 0, params };
+            frame.writeOffset += 3;
+        }
+
+        // Bottom-right corner
+        for (int i = 0; i < cornerSegments; i++) {
+            if (frame.writeOffset + 3 > MAX_VERTICES) return;
+            float a0 = i * angleStep;
+            float a1 = (i + 1) * angleStep;
+            v = frame.persistentMap + frame.writeOffset;
+            v[0] = { x + w - radius, y + h - radius, 0.0f, aaFlag, c, 0, params };
+            v[1] = { x + w - radius + cosf(a0) * radius, y + h - radius + sinf(a0) * radius, 1.0f, aaFlag, c, 0, params };
+            v[2] = { x + w - radius + cosf(a1) * radius, y + h - radius + sinf(a1) * radius, 1.0f, aaFlag, c, 0, params };
+            frame.writeOffset += 3;
+        }
+
+        // Bottom-left corner
+        for (int i = 0; i < cornerSegments; i++) {
+            if (frame.writeOffset + 3 > MAX_VERTICES) return;
+            float a0 = PI_2 + i * angleStep;
+            float a1 = PI_2 + (i + 1) * angleStep;
+            v = frame.persistentMap + frame.writeOffset;
+            v[0] = { x + radius, y + h - radius, 0.0f, aaFlag, c, 0, params };
+            v[1] = { x + radius + cosf(a0) * radius, y + h - radius + sinf(a0) * radius, 1.0f, aaFlag, c, 0, params };
+            v[2] = { x + radius + cosf(a1) * radius, y + h - radius + sinf(a1) * radius, 1.0f, aaFlag, c, 0, params };
+            frame.writeOffset += 3;
+        }
+    }
+
+    inline void Context::DrawRoundedRectOutline(float x, float y, float w, float h, float radius, float thickness, Color color) {
+        // Clamp radius
+        const float maxRadius = ((w < h) ? w : h) * 0.5f;
+        if (radius > maxRadius) radius = maxRadius;
+
+        // Adjust for proper arc/line alignment
+        // Arc centerline should be at (radius - thickness/2) so outer edge lands at original radius
+        float arcRadius = radius - thickness * 0.5f;
+
+        // Draw 4 straight edges
+        DrawRect(x + radius, y, w - radius * 2, thickness, color); // Top
+        DrawRect(x + radius, y + h - thickness, w - radius * 2, thickness, color); // Bottom
+        DrawRect(x, y + radius, thickness, h - radius * 2, color); // Left
+        DrawRect(x + w - thickness, y + radius, thickness, h - radius * 2, color); // Right
+
+        // Draw 4 corner arcs with adjusted radius
+        const int cornerSegments = 8;
+        DrawArc(x + radius, y + radius, arcRadius, PI, PI_3_2, thickness, color, cornerSegments); // Top-left
+        DrawArc(x + w - radius, y + radius, arcRadius, PI_3_2, TAU, thickness, color, cornerSegments); // Top-right
+        DrawArc(x + w - radius, y + h - radius, arcRadius, 0.0f, PI_2, thickness, color, cornerSegments); // Bottom-right
+        DrawArc(x + radius, y + h - radius, arcRadius, PI_2, PI, thickness, color, cornerSegments); // Bottom-left
+    }
+
+    inline void Context::DrawTriangle(float x0, float y0, float x1, float y1, float x2, float y2, Color color) {
+        FrameContext& frame = m_frames[m_currentFrame];
+        if (frame.writeOffset + 3 > MAX_VERTICES) return;
+
+        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(0);
+
+        // Disable AA for filled triangles - SDF approach doesn't apply here
+        float aaFlag = 0.0f;
+
+        v[0] = { x0, y0, 0, aaFlag, c, 0, params };
+        v[1] = { x1, y1, 0, aaFlag, c, 0, params };
+        v[2] = { x2, y2, 0, aaFlag, c, 0, params };
+
+        frame.writeOffset += 3;
+    }
+
+    inline void Context::DrawTriangleOutline(float x0, float y0, float x1, float y1, float x2, float y2, float thickness, Color color) {
+        DrawLine(x0, y0, x1, y1, thickness, color);
+        DrawLine(x1, y1, x2, y2, thickness, color);
+        DrawLine(x2, y2, x0, y0, thickness, color);
+    }
+
+    inline void Context::DrawPolygon(float centerX, float centerY, float radius, int sides, Color color) {
+        if (sides < 3) return;
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        if (frame.writeOffset + sides * 3 > MAX_VERTICES) return;
+
+        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(0);
+        const float angleStep = TAU / sides;
+        float aaFlag = m_shapeAA ? 1.0f : 0.0f;
+
+        for (int i = 0; i < sides; i++) {
+            float a0 = i * angleStep;
+            float a1 = (i + 1) * angleStep;
+
+            // SDF AA: UV.x = radial distance (0 = center, 1 = edge)
+            v[0] = { centerX, centerY, 0.0f, aaFlag, c, 0, params };
+            v[1] = { centerX + cosf(a0) * radius, centerY + sinf(a0) * radius, 1.0f, aaFlag, c, 0, params };
+            v[2] = { centerX + cosf(a1) * radius, centerY + sinf(a1) * radius, 1.0f, aaFlag, c, 0, params };
+            v += 3;
+        }
+        frame.writeOffset += sides * 3;
+    }
+
+    inline void Context::DrawPolygonOutline(float centerX, float centerY, float radius, int sides, float thickness, Color color) {
+        if (sides < 3) return;
+
+        const float angleStep = TAU / sides;
+        for (int i = 0; i < sides; i++) {
+            float a0 = i * angleStep;
+            float a1 = (i + 1) * angleStep;
+            float x0 = centerX + cosf(a0) * radius;
+            float y0 = centerY + sinf(a0) * radius;
+            float x1 = centerX + cosf(a1) * radius;
+            float y1 = centerY + sinf(a1) * radius;
+            DrawLine(x0, y0, x1, y1, thickness, color);
+        }
+    }
+
+    inline void Context::DrawPie(float x, float y, float radius, float startAngle, float endAngle, Color color, int segments) {
+        FrameContext& frame = m_frames[m_currentFrame];
+        if (frame.writeOffset + segments * 3 > MAX_VERTICES) return;
+
+        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(0);
+        const float angleRange = endAngle - startAngle;
+        const float angleStep = angleRange / segments;
+        float aaFlag = m_shapeAA ? 1.0f : 0.0f;
+
+        for (int i = 0; i < segments; i++) {
+            float a0 = startAngle + i * angleStep;
+            float a1 = startAngle + (i + 1) * angleStep;
+
+            // SDF AA: UV.x = radial distance (0 = center, 1 = edge)
+            v[0] = { x, y, 0.0f, aaFlag, c, 0, params };
+            v[1] = { x + cosf(a0) * radius, y + sinf(a0) * radius, 1.0f, aaFlag, c, 0, params };
+            v[2] = { x + cosf(a1) * radius, y + sinf(a1) * radius, 1.0f, aaFlag, c, 0, params };
+            v += 3;
+        }
+        frame.writeOffset += segments * 3;
+    }
+
+    inline void Context::DrawArc(float x, float y, float radius, float startAngle, float endAngle, float thickness, Color color, int segments) {
+        FrameContext& frame = m_frames[m_currentFrame];
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(0);
+        const float angleRange = endAngle - startAngle;
+        const float angleStep = angleRange / segments;
+        float aaFlag = m_shapeAA ? 1.0f : 0.0f;
+
+        if (m_shapeAA && thickness > 1.5f) {
+            // Coverage-based AA: Three layers like circle outlines
+            if (frame.writeOffset + segments * 18 > MAX_VERTICES) return;
+
+            const float aaBorder = 1.5f;
+            const float innerRadius = radius - thickness * 0.5f;
+            const float outerRadius = radius + thickness * 0.5f;
+            const float innerAARadius = innerRadius - aaBorder;
+            const float outerAARadius = outerRadius + aaBorder;
+            const float solidDist = 0.85f;
+
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < segments; i++) {
+                float a0 = startAngle + i * angleStep;
+                float a1 = startAngle + (i + 1) * angleStep;
+                float cos0 = cosf(a0), sin0 = sinf(a0);
+                float cos1 = cosf(a1), sin1 = sinf(a1);
+
+                // Calculate all radii
+                float x0ia = x + cos0 * innerAARadius;
+                float y0ia = y + sin0 * innerAARadius;
+                float x1ia = x + cos1 * innerAARadius;
+                float y1ia = y + sin1 * innerAARadius;
+                float x0i = x + cos0 * innerRadius;
+                float y0i = y + sin0 * innerRadius;
+                float x1i = x + cos1 * innerRadius;
+                float y1i = y + sin1 * innerRadius;
+                float x0o = x + cos0 * outerRadius;
+                float y0o = y + sin0 * outerRadius;
+                float x1o = x + cos1 * outerRadius;
+                float y1o = y + sin1 * outerRadius;
+                float x0oa = x + cos0 * outerAARadius;
+                float y0oa = y + sin0 * outerAARadius;
+                float x1oa = x + cos1 * outerAARadius;
+                float y1oa = y + sin1 * outerAARadius;
+
+                // Inner AA strip (2 tris)
+                v[0] = { x0ia, y0ia, 1.0f, aaFlag, c, 0, params };
+                v[1] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
+                v[2] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
+                v[3] = { x0ia, y0ia, 1.0f, aaFlag, c, 0, params };
+                v[4] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
+                v[5] = { x1ia, y1ia, 1.0f, aaFlag, c, 0, params };
+
+                // Solid middle ring (2 tris)
+                v[6] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
+                v[7] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
+                v[8] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
+                v[9] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
+                v[10] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
+                v[11] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
+
+                // Outer AA strip (2 tris)
+                v[12] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
+                v[13] = { x0oa, y0oa, 1.0f, aaFlag, c, 0, params };
+                v[14] = { x1oa, y1oa, 1.0f, aaFlag, c, 0, params };
+                v[15] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
+                v[16] = { x1oa, y1oa, 1.0f, aaFlag, c, 0, params };
+                v[17] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
+
+                v += 18;
+            }
+            frame.writeOffset += segments * 18;
+        } else {
+            // No AA or thin arc: Simple ring without expansion
+            if (frame.writeOffset + segments * 6 > MAX_VERTICES) return;
+
+            const float innerRadius = radius - thickness * 0.5f;
+            const float outerRadius = radius + thickness * 0.5f;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < segments; i++) {
+                float a0 = startAngle + i * angleStep;
+                float a1 = startAngle + (i + 1) * angleStep;
+                float cos0 = cosf(a0), sin0 = sinf(a0);
+                float cos1 = cosf(a1), sin1 = sinf(a1);
+
+                float x0i = x + cos0 * innerRadius;
+                float y0i = y + sin0 * innerRadius;
+                float x1i = x + cos1 * innerRadius;
+                float y1i = y + sin1 * innerRadius;
+                float x0o = x + cos0 * outerRadius;
+                float y0o = y + sin0 * outerRadius;
+                float x1o = x + cos1 * outerRadius;
+                float y1o = y + sin1 * outerRadius;
+
+                v[0] = { x0i, y0i, 1.0f, 0.0f, c, 0, params };
+                v[1] = { x0o, y0o, 1.0f, 0.0f, c, 0, params };
+                v[2] = { x1o, y1o, 1.0f, 0.0f, c, 0, params };
+                v[3] = { x0i, y0i, 1.0f, 0.0f, c, 0, params };
+                v[4] = { x1o, y1o, 1.0f, 0.0f, c, 0, params };
+                v[5] = { x1i, y1i, 1.0f, 0.0f, c, 0, params };
+                v += 6;
+            }
+            frame.writeOffset += segments * 6;
+        }
+    }
+
+    inline void Context::DrawBezierCurve(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, float thickness, Color color, int segments) {
+        // Cubic Bezier curve using De Casteljau's algorithm
+        // Pre-calculate reciprocal for optimization (multiply is faster than divide)
+        const float rcpSegments = 1.0f / segments;
+
+        for (int i = 0; i < segments; i++) {
+            float t0 = i * rcpSegments;
+            float t1 = (i + 1) * rcpSegments;
+
+            // Calculate point at t0
+            float t = t0;
+            float inv_t = 1.0f - t;
+            float px0 = inv_t * inv_t * inv_t * x0 + 3 * inv_t * inv_t * t * x1 + 3 * inv_t * t * t * x2 + t * t * t * x3;
+            float py0 = inv_t * inv_t * inv_t * y0 + 3 * inv_t * inv_t * t * y1 + 3 * inv_t * t * t * y2 + t * t * t * y3;
+
+            // Calculate point at t1
+            t = t1;
+            inv_t = 1.0f - t;
+            float px1 = inv_t * inv_t * inv_t * x0 + 3 * inv_t * inv_t * t * x1 + 3 * inv_t * t * t * x2 + t * t * t * x3;
+            float py1 = inv_t * inv_t * inv_t * y0 + 3 * inv_t * inv_t * t * y1 + 3 * inv_t * t * t * y2 + t * t * t * y3;
+
+            DrawLine(px0, py0, px1, py1, thickness, color);
+        }
+    }
+
+    inline void Context::DrawRectGradient(float x, float y, float w, float h, Color topColor, Color bottomColor) {
+        FrameContext& frame = m_frames[m_currentFrame];
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;
+
+        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+        uint32_t ct = topColor.Pack();
+        uint32_t cb = bottomColor.Pack();
+        uint32_t params = PACK_PARAMS(0);
+
+        // Triangle 1
+        v[0] = { x, y, 0, 0, ct, 0, params };
+        v[1] = { x + w, y, 0, 0, ct, 0, params };
+        v[2] = { x + w, y + h, 0, 0, cb, 0, params };
+
+        // Triangle 2
+        v[3] = { x, y, 0, 0, ct, 0, params };
+        v[4] = { x + w, y + h, 0, 0, cb, 0, params };
+        v[5] = { x, y + h, 0, 0, cb, 0, params };
+
+        frame.writeOffset += 6;
+    }
+
+    inline void Context::DrawRectGradientH(float x, float y, float w, float h, Color leftColor, Color rightColor) {
+        FrameContext& frame = m_frames[m_currentFrame];
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;
+
+        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+        uint32_t cl = leftColor.Pack();
+        uint32_t cr = rightColor.Pack();
+        uint32_t params = PACK_PARAMS(0);
+
+        // Triangle 1
+        v[0] = { x, y, 0, 0, cl, 0, params };
+        v[1] = { x + w, y, 0, 0, cr, 0, params };
+        v[2] = { x + w, y + h, 0, 0, cr, 0, params };
+
+        // Triangle 2
+        v[3] = { x, y, 0, 0, cl, 0, params };
+        v[4] = { x + w, y + h, 0, 0, cr, 0, params };
+        v[5] = { x, y + h, 0, 0, cl, 0, params };
+
+        frame.writeOffset += 6;
+    }
+
+    inline void Context::DrawRectShadow(float x, float y, float w, float h, float radius, float offsetX, float offsetY, Color color) {
+        // Draw soft shadow using Gaussian-like falloff
+        uint8_t baseAlpha = color.a;
+        const int layers = 12;  // More layers for smoother gradient
+
+        // Pre-calculate reciprocals for optimization (multiply is faster than divide)
+        const float rcpLayers = 1.0f / layers;
+        const float radiusPerLayer = radius * rcpLayers;
+
+        for (int i = layers; i > 0; i--) {
+            // Gaussian-like falloff: stronger in center, fades to edges
+            float t = i * rcpLayers;  // 0.0 to 1.0
+            float gaussianFalloff = t * t;  // Quadratic falloff for smooth blur
+
+            float offset = (layers - i) * radiusPerLayer;
+            float alpha = gaussianFalloff * baseAlpha;
+
+            Color layerColor(color.r, color.g, color.b, (uint8_t)alpha);
+            DrawRect(x + offsetX - offset, y + offsetY - offset, w + offset * 2, h + offset * 2, layerColor);
+        }
+    }
+
+    inline void Context::DrawLineDashed(float x0, float y0, float x1, float y1, float thickness, float dashLength, float gapLength, Color color) {
+        float dx = x1 - x0;
+        float dy = y1 - y0;
+        float totalLength = sqrtf(dx * dx + dy * dy);
+        if (totalLength < 0.001f) return;
+
+        // Pre-calculate reciprocal for optimization (multiply is faster than divide)
+        float rcpLength = 1.0f / totalLength;
+        float dirX = dx * rcpLength;
+        float dirY = dy * rcpLength;
+        const float dashCycle = dashLength + gapLength;
+        float currentPos = 0.0f;
+
+        while (currentPos < totalLength) {
+            float dashEnd = currentPos + dashLength;
+            if (dashEnd > totalLength) dashEnd = totalLength;
+
+            float sx = x0 + dirX * currentPos;
+            float sy = y0 + dirY * currentPos;
+            float ex = x0 + dirX * dashEnd;
+            float ey = y0 + dirY * dashEnd;
+
+            DrawLine(sx, sy, ex, ey, thickness, color);
+
+            currentPos += dashCycle;
+        }
+    }
+
+    inline void Context::DrawTextMultiColor(const char* text, float x, float y, const char* fontName, int fontSize, const Color* colors, int colorCount, Color outlineColor, float outlineThickness, TextAlign align) {
+        if (!text || !*text || colorCount == 0) return;
+
+        // Calculate alignment offset
+        float startX = x;
+        if (align == TextAlign::Center) {
+            float textWidth = MeasureText(text, fontName, fontSize, outlineThickness);
+            startX = x - textWidth * 0.5f;
+        }
+        else if (align == TextAlign::Right) {
+            float textWidth = MeasureText(text, fontName, fontSize, outlineThickness);
+            startX = x - textWidth;
+        }
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        float cursorX = startX;
+        uint32_t oc = outlineColor.Pack();
+        uint32_t params = PACK_PARAMS(1);  // Text primitive with clip index
+        int charIndex = 0;
+
+        // Pixel-snap Y for sharper text
+        float snappedY = floorf(y + 0.5f);
+
+        while (*text) {
+            Color currentColor = colors[charIndex % colorCount];
+            uint32_t c = currentColor.Pack();
+
+            uint32_t codepoint = DecodeUTF8(text);
+            GlyphInfo* glyph = GetOrCreateGlyph(fontName, fontSize, codepoint, outlineThickness);
+            if (!glyph) { charIndex++; continue; }
+
+            if (frame.writeOffset + 6 > MAX_VERTICES) break;
+
+            // Pixel-snap for maximum sharpness
+            float glyphX = floorf(cursorX + glyph->bearingX + 0.5f);
+            float glyphY = snappedY;
+            float x0 = glyphX;
+            float y0 = glyphY;
+            float x1 = glyphX + glyph->width;
+            float y1 = glyphY + glyph->height;
+
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            v[0] = { x0, y0, glyph->u0, glyph->v0, c, oc, params };
+            v[1] = { x1, y0, glyph->u1, glyph->v0, c, oc, params };
+            v[2] = { x1, y1, glyph->u1, glyph->v1, c, oc, params };
+            v[3] = { x0, y0, glyph->u0, glyph->v0, c, oc, params };
+            v[4] = { x1, y1, glyph->u1, glyph->v1, c, oc, params };
+            v[5] = { x0, y1, glyph->u0, glyph->v1, c, oc, params };
+
+            frame.writeOffset += 6;
+            cursorX += glyph->advanceX;
+            charIndex++;
+        }
+    }
+
+    // ============================================================================
+    // FLUSH - SINGLE DRAW CALL FOR ENTIRE FRAME
+    // ============================================================================
+
+    inline void __attribute__((noinline)) Context::Flush() {
+        FrameContext& frame = m_frames[m_currentFrame];
+
+        if (frame.writeOffset == 0) return;  // Nothing to draw
+
+        // Upload atlas if glyphs were added this frame
+        if (m_atlas.needsUpload) {
+            D3D11_MAPPED_SUBRESOURCE mapped;
+            m_context->Map(m_atlas.texture, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+            memcpy(mapped.pData, m_atlas.cpuData.data(), m_atlas.atlasSize * m_atlas.atlasSize * 2);  // R8G8
+            m_context->Unmap(m_atlas.texture, 0);
+            m_atlas.needsUpload = false;
+        }
+
+        // Update constant buffer (only if screen size changed)
+        if (m_cbDirty) {
+            D3D11_MAPPED_SUBRESOURCE mapped;
+            m_context->Map(m_screenSizeCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+            // Upload reciprocal screen size for optimized vertex shader (multiply is faster than divide)
+            ((float*)mapped.pData)[0] = 1.0f / m_screenWidth;
+            ((float*)mapped.pData)[1] = 1.0f / m_screenHeight;
+            m_context->Unmap(m_screenSizeCB, 0);
+            m_cbDirty = false;
+        }
+
+        // Upload clip rects if any were used this frame (only upload used rects)
+        if (m_clipRectsDirty && m_clipNextIndex > 1) {
+            D3D11_MAPPED_SUBRESOURCE mapped;
+            m_context->Map(m_clipRectsCB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+            // Pack as float4 array: (x, y, w, h) per rect - only upload used indices
+            float* dst = (float*)mapped.pData;
+            for (int i = 0; i < m_clipNextIndex; i++) {
+                dst[i * 4 + 0] = m_clipRects[i].x;
+                dst[i * 4 + 1] = m_clipRects[i].y;
+                dst[i * 4 + 2] = m_clipRects[i].w;
+                dst[i * 4 + 3] = m_clipRects[i].h;
+            }
+            m_context->Unmap(m_clipRectsCB, 0);
+            m_clipRectsDirty = false;
+        }
+
+        // Set immutable state (only once per context lifetime OR after resize)
+        if (!m_stateInitialized) {
+            m_context->OMSetBlendState(m_blendState, nullptr, 0xFFFFFFFF);
+            m_context->OMSetDepthStencilState(m_depthStencilState, 0);
+            m_context->IASetInputLayout(m_unifiedLayout);
+            m_context->VSSetShader(m_unifiedVS, nullptr, 0);
+            m_context->PSSetShader(m_unifiedPS, nullptr, 0);
+            m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            m_context->PSSetShaderResources(0, 1, &m_atlas.srv);
+            m_context->VSSetConstantBuffers(0, 1, &m_screenSizeCB);  // Bind screen size CB
+            m_context->PSSetConstantBuffers(1, 1, &m_clipRectsCB);   // Bind clip rects CB to PS
+            m_stateInitialized = true;
+        }
+
+        // Set sampler state only when changed (avoid redundant D3D11 calls)
+        if (m_textAADirty) {
+            ID3D11SamplerState* sampler = m_textAA ? m_samplerStateAA : m_samplerState;
+            m_context->PSSetSamplers(0, 1, &sampler);
+            m_textAADirty = false;
+        }
+
+        // Set rasterizer state (with or without scissor)
+        m_context->RSSetState(m_scissorEnabled ? m_rasterizerStateScissor : m_rasterizerState);
+        if (m_scissorEnabled) {
+            m_context->RSSetScissorRects(1, &m_scissorRect);
+        }
+
+        // Update viewport
+        D3D11_VIEWPORT vp = { 0, 0, m_screenWidth, m_screenHeight, 0, 1 };
+        m_context->RSSetViewports(1, &vp);
+
+        // Set vertex buffer (changes per frame due to triple buffering)
+        UINT stride = sizeof(UnifiedVertex);
+        UINT offset = 0;
+        m_context->IASetVertexBuffers(0, 1, &frame.vertexBuffer, &stride, &offset);
+
+        // Single draw call for entire frame
+        m_context->Draw(frame.writeOffset, 0);
+
+        // Save TOTAL vertex count for display on next frame
+        m_completedFrameVertexCount = frame.writeOffset;
+
+        // Signal GPU completion
+        m_context->End(frame.fence);
+        frame.gpuBusy = true;
+
+        // Advance to next frame buffer
+        m_currentFrame = (m_currentFrame + 1) % 3;
+
+        // Wait for next buffer to be ready (GPU must finish with it before we write)
+        FrameContext& nextFrame = m_frames[m_currentFrame];
+        if (nextFrame.gpuBusy) {
+            // Poll for GPU completion (should be instant with triple buffering)
+            BOOL data = FALSE;
+            while (m_context->GetData(nextFrame.fence, &data, sizeof(BOOL), 0) != S_OK || !data) {
+                _mm_pause();
+            }
+            nextFrame.gpuBusy = false;
+        }
+
+        nextFrame.writeOffset = 0;  // Reset for new frame
+    }
+
+    inline float Context::GetVertexUsagePercent() const {
+        return (float)m_completedFrameVertexCount / (float)MAX_VERTICES * 100.0f;
+    }
+
+    inline void Context::SetScissorRect(float x, float y, float w, float h) {
+        m_scissorEnabled = true;
+        m_scissorRect.left = (LONG)x;
+        m_scissorRect.top = (LONG)y;
+        m_scissorRect.right = (LONG)(x + w);
+        m_scissorRect.bottom = (LONG)(y + h);
+    }
+
+    inline void Context::ClearScissorRect() {
+        m_scissorEnabled = false;
+    }
+
+    // ============================================================================
+    // CLIP RECT STACK - GPU-accelerated clipping with intersection
+    // ============================================================================
+
+    inline void Context::PushClipRect(float x, float y, float w, float h) {
+        // Check if we have room for another clip rect this frame
+        if (m_clipNextIndex >= MAX_CLIP_RECTS) return;
+        if (m_clipStackDepth >= MAX_CLIP_RECTS) return;
+
+        // Calculate intersection with parent clip rect (if any)
+        if (m_clipStackDepth > 0) {
+            int parentIndex = m_clipIndexStack[m_clipStackDepth - 1];
+            const ClipRect& parent = m_clipRects[parentIndex];
+            // Intersect with parent
+            float newLeft = (x > parent.x) ? x : parent.x;
+            float newTop = (y > parent.y) ? y : parent.y;
+            float parentRight = parent.x + parent.w;
+            float parentBottom = parent.y + parent.h;
+            float newRight = ((x + w) < parentRight) ? (x + w) : parentRight;
+            float newBottom = ((y + h) < parentBottom) ? (y + h) : parentBottom;
+
+            // Clamp to valid rect (width/height >= 0)
+            float newW = newRight - newLeft;
+            float newH = newBottom - newTop;
+            if (newW < 0) newW = 0;
+            if (newH < 0) newH = 0;
+
+            x = newLeft;
+            y = newTop;
+            w = newW;
+            h = newH;
+        }
+
+        // Allocate a new unique index for this clip rect
+        int newIndex = m_clipNextIndex++;
+        m_clipRects[newIndex] = { x, y, w, h };
+
+        // Push the index onto the stack
+        m_clipIndexStack[m_clipStackDepth++] = newIndex;
+        m_clipRectsDirty = true;
+    }
+
+    inline void Context::PopClipRect() {
+        if (m_clipStackDepth > 0) {
+            m_clipStackDepth--;
+            // Note: We don't decrement m_clipNextIndex - each Push gets a unique index
+            // This is essential for deferred rendering where multiple regions share indices
+        }
+    }
+
+    inline void Context::ClearClipStack() {
+        m_clipStackDepth = 0;
+        m_clipNextIndex = 1;  // Reset allocation (index 0 = no clipping)
+    }
+
+    #undef PACK_PARAMS  // Clean up macro
+
+} // namespace MinimalD3D11
+
+
+inline MinimalD3D11::Context* g_draw = nullptr;
