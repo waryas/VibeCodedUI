@@ -22,15 +22,17 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <stdint.h>
-#include <vector>
+#include <memory>
 #include <unordered_map>
 #include <string>
 #include <algorithm>
 #include <cmath>
+#include <wincodec.h>
 
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "windowscodecs.lib")
 #undef DrawText
 
 // Dynamic D3DCompiler function pointer
@@ -125,6 +127,67 @@ namespace MinimalD3D11 {
         void DrawLineDashed(float x0, float y0, float x1, float y1, float thickness, float dashLength, float gapLength, Color color);
         void DrawTextMultiColor(const char* text, float x, float y, const char* fontName, int fontSize, const Color* colors, int colorCount, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);
 
+        // ============================================================================
+        // TEXTURE API - Register and draw textures from memory
+        // ============================================================================
+
+        // Register texture from raw RGBA data (returns handle ID, 0 on failure)
+        // Data is copied into atlas - caller can free original after call
+        uint32_t RegisterTexture(const uint8_t* rgbaData, int width, int height);
+
+        // Register texture from encoded image in memory (PNG/JPEG/BMP/WEBP/GIF/TIFF)
+        // Uses WIC for decoding. Returns handle ID, 0 on failure.
+        uint32_t RegisterTextureFromMemory(const void* data, size_t dataSize);
+
+        // Unregister texture (marks as invalid - atlas space not reclaimed until ClearTextureAtlas)
+        void UnregisterTexture(uint32_t textureId);
+
+        // Clear all textures and reset atlas (call during scene transitions)
+        void ClearTextureAtlas();
+
+        // Draw texture at position (stretches to fit w x h)
+        void DrawTexture(uint32_t textureId, float x, float y, float w, float h, Color tint = Color(255, 255, 255, 255));
+
+        // Draw texture with source rect (for sprite sheets)
+        void DrawTextureRect(uint32_t textureId, float x, float y, float w, float h,
+                             float srcX, float srcY, float srcW, float srcH, Color tint = Color(255, 255, 255, 255));
+
+        // Draw mask using texture's alpha channel, apply solid color
+        void DrawMaskAlpha(uint32_t textureId, float x, float y, float w, float h, Color color);
+
+        // Draw mask using texture luminance as alpha (for non-alpha images)
+        void DrawMaskLuminance(uint32_t textureId, float x, float y, float w, float h, Color color);
+
+        // ============================================================================
+        // ANIMATED TEXTURE API - GIF support with auto-animation
+        // ============================================================================
+
+        // Register animated texture from encoded GIF in memory
+        // Returns animated texture ID, 0 on failure
+        uint32_t RegisterAnimatedTextureFromMemory(const void* data, size_t dataSize);
+
+        // Draw animated texture (auto-advances frames based on deltaTime)
+        // deltaTime = seconds since last frame (e.g., 1.0/60.0 for 60fps)
+        void DrawAnimatedTexture(uint32_t animId, float x, float y, float w, float h,
+                                 float deltaTime, Color tint = Color(255, 255, 255, 255));
+
+        // Set animation playback time directly (in seconds)
+        void SetAnimationTime(uint32_t animId, float timeSeconds);
+
+        // Reset animation to first frame
+        void ResetAnimation(uint32_t animId);
+
+        // Pause/resume animation playback
+        void SetAnimationPlaying(uint32_t animId, bool playing);
+
+        // Get animation info
+        uint32_t GetAnimationFrameCount(uint32_t animId);
+        uint32_t GetAnimationCurrentFrame(uint32_t animId);
+        float GetAnimationDuration(uint32_t animId);  // Total duration in seconds
+
+        // Unregister animated texture (frees all frames)
+        void UnregisterAnimatedTexture(uint32_t animId);
+
         // Submit all commands and draw - SINGLE DRAW CALL
         void Flush();
 
@@ -149,6 +212,24 @@ namespace MinimalD3D11 {
         // Get current screen dimensions
         float GetScreenWidth() const { return m_screenWidth; }
         float GetScreenHeight() const { return m_screenHeight; }
+
+        // Get text atlas usage percentage (0.0 to 100.0)
+        float GetTextAtlasUsagePercent() const;
+
+        // Get texture atlas usage percentage (0.0 to 100.0)
+        float GetTextureAtlasUsagePercent() const;
+
+        // Get registered texture count
+        uint32_t GetTextureCount() const { return (uint32_t)m_textures.size(); }
+
+        // Get animated texture count
+        uint32_t GetAnimatedTextureCount() const { return (uint32_t)m_animatedTextures.size(); }
+
+        // Get texture dimensions by ID (returns false if not found)
+        bool GetTextureSize(uint32_t textureId, float& outWidth, float& outHeight) const;
+
+        // Get animated texture dimensions by ID (returns false if not found)
+        bool GetAnimatedTextureSize(uint32_t animId, float& outWidth, float& outHeight) const;
 
     private:
         // UNIFIED VERTEX FORMAT - used for both shapes and text
@@ -248,18 +329,68 @@ namespace MinimalD3D11 {
         struct MegaAtlas {
             ID3D11Texture2D* texture = nullptr;
             ID3D11ShaderResourceView* srv = nullptr;
-            std::vector<uint8_t> cpuData;  // CPU-side copy for dynamic updates
+            std::unique_ptr<uint8_t[]> cpuData;  // CPU-side copy for dynamic updates (fixed allocation)
             RectPacker packer;
             std::unordered_map<GlyphKey, GlyphInfo, GlyphKeyHash> glyphs;
             int atlasSize;
             bool needsUpload = false;
 
             MegaAtlas() : packer(2048, 2048), atlasSize(2048) {  // 2048x2048 = 8MB (R8G8)
-                // Pre-allocate and zero-initialize atlas data
-                // Note: resize() with value param may double-init; use resize() + memset for clarity
-                cpuData.resize(atlasSize * atlasSize * 2);
-                memset(cpuData.data(), 0, cpuData.size());  // Explicit zero-init (required for GPU texture)
+                // Pre-allocate and zero-initialize atlas data (single allocation, no realloc)
+                size_t dataSize = (size_t)atlasSize * atlasSize * 2;
+                cpuData = std::make_unique<uint8_t[]>(dataSize);
+                memset(cpuData.get(), 0, dataSize);  // Explicit zero-init (required for GPU texture)
             }
+        };
+
+        // RAII helper for COM objects (zero-leak guarantee)
+        template<typename T>
+        struct ComPtr {
+            T* ptr = nullptr;
+            ~ComPtr() { if (ptr) ptr->Release(); }
+            T** operator&() { return &ptr; }
+            T* operator->() { return ptr; }
+            operator bool() const { return ptr != nullptr; }
+        };
+
+        // Texture atlas for user textures (RGBA)
+        struct TextureAtlas {
+            ID3D11Texture2D* texture = nullptr;
+            ID3D11ShaderResourceView* srv = nullptr;
+            std::unique_ptr<uint8_t[]> cpuData;  // RGBA format (fixed allocation)
+            RectPacker packer;
+            int atlasSize;
+            bool needsUpload = false;
+
+            TextureAtlas() : packer(2048, 2048), atlasSize(2048) {
+                // Single allocation, no realloc - RGBA = 4 bytes/pixel
+                size_t dataSize = (size_t)atlasSize * atlasSize * 4;
+                cpuData = std::make_unique<uint8_t[]>(dataSize);
+                memset(cpuData.get(), 0, dataSize);
+            }
+        };
+
+        // Texture handle for registered textures
+        struct TextureHandle {
+            float u0, v0, u1, v1;  // UV coords in atlas
+            float width, height;   // Original texture size
+            bool valid = false;
+        };
+
+        // Animated texture (GIF) handle
+        static constexpr uint32_t MAX_ANIMATION_FRAMES = 512;  // Max frames per animated texture
+
+        struct AnimatedTextureHandle {
+            uint32_t frameIds[MAX_ANIMATION_FRAMES];   // Texture IDs for each frame (fixed array)
+            uint32_t delays[MAX_ANIMATION_FRAMES];     // Delay in milliseconds per frame (fixed array)
+            uint32_t frameCount;              // Actual number of frames
+            uint32_t loopCount;               // 0 = infinite loop
+            float width, height;              // Frame dimensions
+            double currentTime;               // Current playback time in seconds
+            uint32_t currentFrame;            // Current frame index
+            uint32_t loopCounter;             // Current loop iteration
+            bool playing;                     // Is animation playing
+            bool valid = false;
         };
 
         ID3D11Device* m_device = nullptr;
@@ -276,6 +407,18 @@ namespace MinimalD3D11 {
         // Single mega-atlas for all text + fast ASCII cache
         FastGlyphCache m_fastGlyphCache;
         MegaAtlas m_atlas;
+
+        // Texture atlas for user textures
+        TextureAtlas m_textureAtlas;
+        std::unordered_map<uint32_t, TextureHandle> m_textures;
+        uint32_t m_nextTextureId = 1;
+
+        // Animated textures (GIF support)
+        std::unordered_map<uint32_t, AnimatedTextureHandle> m_animatedTextures;
+        uint32_t m_nextAnimatedTextureId = 1;
+
+        // WIC factory for image decoding (cached for performance)
+        IWICImagingFactory* m_wicFactory = nullptr;
 
         // Unified shaders (single VS/PS pair for everything)
         ID3D11VertexShader* m_unifiedVS = nullptr;
@@ -321,14 +464,35 @@ namespace MinimalD3D11 {
         // Pre-allocated buffer for DrawTextW UTF-8 conversion (avoids 4KB stack alloc per call)
         char m_utf8ConvBuffer[4096];
 
+        // Pre-allocated scratch buffers for glyph rasterization (avoids heap allocs per glyph)
+        // Max glyph size: 256px * 4x supersample = 1024px, so 1024*1024 = 1MB per buffer
+        static constexpr size_t GLYPH_SCRATCH_SIZE = 1024 * 1024;
+        uint8_t* m_glyphScratch[4] = {};  // [0]=text, [1]=outline, [2]=temp, [3]=output
+
+        // Pre-allocated buffer for image decoding (reused, grows as needed)
+        uint8_t* m_imageDecodeBuffer = nullptr;
+        size_t m_imageDecodeBufferSize = 0;
+
+        // Helper to ensure image decode buffer is large enough
+        uint8_t* EnsureImageBuffer(size_t size) {
+            if (size > m_imageDecodeBufferSize) {
+                free(m_imageDecodeBuffer);
+                m_imageDecodeBuffer = (uint8_t*)malloc(size);
+                m_imageDecodeBufferSize = m_imageDecodeBuffer ? size : 0;
+            }
+            return m_imageDecodeBuffer;
+        }
+
         // Internal methods
         bool CreateShaders();
         bool CreatePipelineState();
         bool CreateBuffers();
         bool CreateMegaAtlas();
+        bool CreateTextureAtlas();  // Create texture atlas for user textures
         bool CreateRenderTarget();  // Create/recreate RTV from swap chain
+        bool CreateScratchBuffers();  // Create glyph scratch buffers
         GlyphInfo* GetOrCreateGlyph(const char* fontName, int fontSize, uint32_t charCode, float outlineThickness);
-        void RasterizeGlyph(const GlyphKey& key, int& outWidth, int& outHeight, std::vector<uint8_t>& outData, ABC& outAbc, TEXTMETRICA& outTm);
+        void RasterizeGlyph(const GlyphKey& key, int& outWidth, int& outHeight, uint8_t* outData, size_t outDataSize, ABC& outAbc, TEXTMETRICA& outTm);
     };
 
     // ============================================================================
@@ -383,7 +547,8 @@ VS_OUTPUT main(VS_INPUT input) {
 )";
 
     static const char* g_unifiedPS = R"(
-Texture2D megaAtlas : register(t0);
+Texture2D megaAtlas : register(t0);      // Text atlas (R8G8)
+Texture2D textureAtlas : register(t1);   // User textures (RGBA)
 SamplerState atlasSampler : register(s0);
 
 // Clip rects constant buffer: 16 float4s (x, y, w, h per rect)
@@ -403,6 +568,7 @@ struct PS_INPUT {
 
 float4 main(PS_INPUT input) : SV_TARGET {
     // Extract primitive type and clip index
+    // Primitive types: 0=shape, 1=text, 2=texture, 3=alpha mask, 4=luminance mask
     uint primitiveType = input.packedParams & 0xFF;
     uint clipIndex = (input.packedParams >> 8) & 0xF;
 
@@ -443,7 +609,26 @@ float4 main(PS_INPUT input) : SV_TARGET {
         return input.color;
     }
 
-    // Text path: sample atlas and blend outline behind text
+    // Textured quad: sample RGBA texture atlas, multiply by tint
+    if (primitiveType == 2) {
+        float4 tex = textureAtlas.Sample(atlasSampler, input.uv);
+        return tex * input.color;  // color = tint
+    }
+
+    // Alpha mask: use texture alpha channel only, apply solid color
+    if (primitiveType == 3) {
+        float4 tex = textureAtlas.Sample(atlasSampler, input.uv);
+        return float4(input.color.rgb, input.color.a * tex.a);
+    }
+
+    // Luminance mask: convert texture RGB to grayscale for alpha
+    if (primitiveType == 4) {
+        float4 tex = textureAtlas.Sample(atlasSampler, input.uv);
+        float luma = dot(tex.rgb, float3(0.299, 0.587, 0.114));
+        return float4(input.color.rgb, input.color.a * luma);
+    }
+
+    // Text path (primitiveType == 1): sample atlas and blend outline behind text
     float2 alphas = megaAtlas.Sample(atlasSampler, input.uv).rg;
     float outlineAlpha = alphas.r * 0.86;  // Reduce outline strength
 
@@ -489,8 +674,19 @@ float4 main(PS_INPUT input) : SV_TARGET {
         if (!CreatePipelineState()) return false;
         if (!CreateBuffers()) return false;
         if (!CreateMegaAtlas()) return false;
+        if (!CreateTextureAtlas()) return false;
+        if (!CreateScratchBuffers()) return false;
 
         m_cbDirty = true;  // Ensure constant buffer is uploaded on first frame
+        return true;
+    }
+
+    inline bool Context::CreateScratchBuffers() {
+        // Allocate glyph scratch buffers (4 x 1MB = 4MB total)
+        for (int i = 0; i < 4; i++) {
+            m_glyphScratch[i] = (uint8_t*)malloc(GLYPH_SCRATCH_SIZE);
+            if (!m_glyphScratch[i]) return false;
+        }
         return true;
     }
 
@@ -559,6 +755,17 @@ float4 main(PS_INPUT input) : SV_TARGET {
         if (m_rtv) m_rtv->Release();
         if (m_atlas.texture) m_atlas.texture->Release();
         if (m_atlas.srv) m_atlas.srv->Release();
+
+        // Release texture atlas resources
+        if (m_textureAtlas.texture) m_textureAtlas.texture->Release();
+        if (m_textureAtlas.srv) m_textureAtlas.srv->Release();
+
+        // Release WIC factory
+        if (m_wicFactory) { m_wicFactory->Release(); m_wicFactory = nullptr; }
+
+        // Free scratch buffers
+        for (int i = 0; i < 4; i++) { free(m_glyphScratch[i]); m_glyphScratch[i] = nullptr; }
+        free(m_imageDecodeBuffer); m_imageDecodeBuffer = nullptr; m_imageDecodeBufferSize = 0;
 
         if (m_unifiedVS) m_unifiedVS->Release();
         if (m_unifiedPS) m_unifiedPS->Release();
@@ -792,7 +999,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
         texDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
 
         D3D11_SUBRESOURCE_DATA initData = {};
-        initData.pSysMem = m_atlas.cpuData.data();
+        initData.pSysMem = m_atlas.cpuData.get();
         initData.SysMemPitch = m_atlas.atlasSize * 2;  // R8G8 = 2 bytes per pixel
 
         if (FAILED(m_device->CreateTexture2D(&texDesc, &initData, &m_atlas.texture))) return false;
@@ -801,7 +1008,30 @@ float4 main(PS_INPUT input) : SV_TARGET {
         return true;
     }
 
-    inline void Context::RasterizeGlyph(const GlyphKey& key, int& outWidth, int& outHeight, std::vector<uint8_t>& outData, ABC& outAbc, TEXTMETRICA& outTm) {
+    inline bool Context::CreateTextureAtlas() {
+        // Create 2048x2048 R8G8B8A8_UNORM texture atlas for user textures (16MB)
+        D3D11_TEXTURE2D_DESC texDesc = {};
+        texDesc.Width = m_textureAtlas.atlasSize;
+        texDesc.Height = m_textureAtlas.atlasSize;
+        texDesc.MipLevels = 1;
+        texDesc.ArraySize = 1;
+        texDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;  // RGBA for user textures
+        texDesc.SampleDesc.Count = 1;
+        texDesc.Usage = D3D11_USAGE_DYNAMIC;
+        texDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        texDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+        D3D11_SUBRESOURCE_DATA initData = {};
+        initData.pSysMem = m_textureAtlas.cpuData.get();
+        initData.SysMemPitch = m_textureAtlas.atlasSize * 4;  // RGBA = 4 bytes per pixel
+
+        if (FAILED(m_device->CreateTexture2D(&texDesc, &initData, &m_textureAtlas.texture))) return false;
+        if (FAILED(m_device->CreateShaderResourceView(m_textureAtlas.texture, nullptr, &m_textureAtlas.srv))) return false;
+
+        return true;
+    }
+
+    inline void Context::RasterizeGlyph(const GlyphKey& key, int& outWidth, int& outHeight, uint8_t* outData, size_t outDataSize, ABC& outAbc, TEXTMETRICA& outTm) {
         // Use GDI to rasterize glyph with optional outline (Windows only)
         HDC hdc = CreateCompatibleDC(nullptr);
 
@@ -864,10 +1094,25 @@ float4 main(PS_INPUT input) : SV_TARGET {
         int renderY = key.outlineThickness * supersample;
         TextOutW(hdc, renderX, renderY, chBuf, chLen);
 
+        // Use pre-allocated scratch buffers instead of heap allocation
+        // m_glyphScratch[0] = textData, [1] = outlineData, [2] = tempData
+        size_t renderPixels = (size_t)renderWidth * renderHeight;
+        if (renderPixels > GLYPH_SCRATCH_SIZE) {
+            // Glyph too large for scratch buffer - cleanup and return empty
+            DeleteObject(hFont);
+            DeleteObject(hbm);
+            DeleteDC(hdc);
+            outWidth = outHeight = 0;
+            return;
+        }
+
+        uint8_t* textData = m_glyphScratch[0];
+        uint8_t* outlineData = m_glyphScratch[1];
+        uint8_t* tempData = m_glyphScratch[2];
+
         // Extract grayscale data for text using luminance (avoids ClearType color fringing)
         // ClearType renders RGB subpixels differently; luminance gives neutral grayscale
-        std::vector<uint8_t> textData(renderWidth * renderHeight);
-        for (int i = 0; i < renderWidth * renderHeight; i++) {
+        for (int i = 0; i < (int)renderPixels; i++) {
             // BGRA format: bits[0]=B, bits[1]=G, bits[2]=R
             // Luminance weights: 0.299*R + 0.587*G + 0.114*B (BT.601)
             // Using integer math: (77*R + 150*G + 29*B) >> 8
@@ -879,12 +1124,10 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
         // Generate outline channel if needed using separable dilation (O(w*h*r) instead of O(w*h*r²))
         // Two-pass approach: horizontal max, then vertical max
-        std::vector<uint8_t> outlineData(renderWidth * renderHeight, 0);
+        memset(outlineData, 0, renderPixels);
         if (key.outlineThickness > 0) {
             int dilateRadius = key.outlineThickness * supersample;
-
-            // Temporary buffer for horizontal pass
-            std::vector<uint8_t> tempData(renderWidth * renderHeight, 0);
+            memset(tempData, 0, renderPixels);
 
             // Pass 1: Horizontal maximum filter
             for (int y = 0; y < renderHeight; y++) {
@@ -921,7 +1164,15 @@ float4 main(PS_INPUT input) : SV_TARGET {
         // Use gamma-correct blending to match DirectWrite's text weight
         outWidth = renderWidth / supersample;
         outHeight = renderHeight / supersample;
-        outData.resize(outWidth * outHeight * 2);  // 2 bytes per pixel
+        size_t requiredOutSize = (size_t)outWidth * outHeight * 2;  // 2 bytes per pixel
+        if (requiredOutSize > outDataSize) {
+            // Output buffer too small - cleanup and return empty
+            DeleteObject(hFont);
+            DeleteObject(hbm);
+            DeleteDC(hdc);
+            outWidth = outHeight = 0;
+            return;
+        }
 
         // Precompute gamma LUTs for fast conversion (gamma 2.2)
         // sRGB to linear: x^2.2, linear to sRGB: x^(1/2.2)
@@ -1086,12 +1337,16 @@ float4 main(PS_INPUT input) : SV_TARGET {
             return &it->second;  // Cache hit
         }
 
-        // Cache miss: rasterize and add to atlas
+        // Cache miss: rasterize and add to atlas (uses m_glyphScratch[3] for output)
         int glyphWidth, glyphHeight;
-        std::vector<uint8_t> glyphData;
         ABC abc;
         TEXTMETRICA tm;
-        RasterizeGlyph(key, glyphWidth, glyphHeight, glyphData, abc, tm);
+        uint8_t* glyphData = m_glyphScratch[3];  // Pre-allocated output buffer
+        RasterizeGlyph(key, glyphWidth, glyphHeight, glyphData, GLYPH_SCRATCH_SIZE, abc, tm);
+
+        if (glyphWidth == 0 || glyphHeight == 0) {
+            return nullptr;  // Glyph rasterization failed
+        }
 
         // Pack into atlas
         int atlasX, atlasY;
@@ -2226,13 +2481,22 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
         if (frame.writeOffset == 0) return;  // Nothing to draw
 
-        // Upload atlas if glyphs were added this frame
+        // Upload text atlas if glyphs were added this frame
         if (m_atlas.needsUpload) {
             D3D11_MAPPED_SUBRESOURCE mapped;
             m_context->Map(m_atlas.texture, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
-            memcpy(mapped.pData, m_atlas.cpuData.data(), m_atlas.atlasSize * m_atlas.atlasSize * 2);  // R8G8
+            memcpy(mapped.pData, m_atlas.cpuData.get(), m_atlas.atlasSize * m_atlas.atlasSize * 2);  // R8G8
             m_context->Unmap(m_atlas.texture, 0);
             m_atlas.needsUpload = false;
+        }
+
+        // Upload texture atlas if textures were added this frame
+        if (m_textureAtlas.needsUpload) {
+            D3D11_MAPPED_SUBRESOURCE mapped;
+            m_context->Map(m_textureAtlas.texture, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+            memcpy(mapped.pData, m_textureAtlas.cpuData.get(), m_textureAtlas.atlasSize * m_textureAtlas.atlasSize * 4);  // RGBA
+            m_context->Unmap(m_textureAtlas.texture, 0);
+            m_textureAtlas.needsUpload = false;
         }
 
         // Update constant buffer (only if screen size changed)
@@ -2270,7 +2534,9 @@ float4 main(PS_INPUT input) : SV_TARGET {
             m_context->VSSetShader(m_unifiedVS, nullptr, 0);
             m_context->PSSetShader(m_unifiedPS, nullptr, 0);
             m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            m_context->PSSetShaderResources(0, 1, &m_atlas.srv);
+            // Bind both atlases: t0 = text atlas, t1 = texture atlas
+            ID3D11ShaderResourceView* srvs[2] = { m_atlas.srv, m_textureAtlas.srv };
+            m_context->PSSetShaderResources(0, 2, srvs);
             m_context->VSSetConstantBuffers(0, 1, &m_screenSizeCB);  // Bind screen size CB
             m_context->PSSetConstantBuffers(1, 1, &m_clipRectsCB);   // Bind clip rects CB to PS
             m_stateInitialized = true;
@@ -2327,6 +2593,37 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
     inline float Context::GetVertexUsagePercent() const {
         return (float)m_completedFrameVertexCount / (float)MAX_VERTICES * 100.0f;
+    }
+
+    inline float Context::GetTextAtlasUsagePercent() const {
+        // Calculate based on packer position (approximation - actual usage may be less due to packing gaps)
+        const RectPacker& p = m_atlas.packer;
+        float totalPixels = (float)(m_atlas.atlasSize * m_atlas.atlasSize);
+        float usedPixels = (float)(p.currentY * m_atlas.atlasSize + p.currentX * p.currentRowHeight);
+        return (usedPixels / totalPixels) * 100.0f;
+    }
+
+    inline float Context::GetTextureAtlasUsagePercent() const {
+        const RectPacker& p = m_textureAtlas.packer;
+        float totalPixels = (float)(m_textureAtlas.atlasSize * m_textureAtlas.atlasSize);
+        float usedPixels = (float)(p.currentY * m_textureAtlas.atlasSize + p.currentX * p.currentRowHeight);
+        return (usedPixels / totalPixels) * 100.0f;
+    }
+
+    inline bool Context::GetTextureSize(uint32_t textureId, float& outWidth, float& outHeight) const {
+        auto it = m_textures.find(textureId);
+        if (it == m_textures.end() || !it->second.valid) return false;
+        outWidth = it->second.width;
+        outHeight = it->second.height;
+        return true;
+    }
+
+    inline bool Context::GetAnimatedTextureSize(uint32_t animId, float& outWidth, float& outHeight) const {
+        auto it = m_animatedTextures.find(animId);
+        if (it == m_animatedTextures.end() || !it->second.valid) return false;
+        outWidth = it->second.width;
+        outHeight = it->second.height;
+        return true;
     }
 
     inline void Context::SetScissorRect(float x, float y, float w, float h) {
@@ -2394,6 +2691,448 @@ float4 main(PS_INPUT input) : SV_TARGET {
     inline void Context::ClearClipStack() {
         m_clipStackDepth = 0;
         m_clipNextIndex = 1;  // Reset allocation (index 0 = no clipping)
+    }
+
+    // ============================================================================
+    // TEXTURE API IMPLEMENTATION
+    // ============================================================================
+
+    inline uint32_t Context::RegisterTexture(const uint8_t* rgbaData, int width, int height) {
+        if (!rgbaData || width <= 0 || height <= 0) return 0;
+
+        // Pack texture into atlas
+        int packX, packY;
+        if (!m_textureAtlas.packer.Pack(width, height, packX, packY)) {
+            return 0;  // Atlas full
+        }
+
+        // Copy texture data to atlas CPU buffer (row by row)
+        for (int y = 0; y < height; y++) {
+            int srcOffset = y * width * 4;
+            int dstOffset = ((packY + y) * m_textureAtlas.atlasSize + packX) * 4;
+            memcpy(m_textureAtlas.cpuData.get() + dstOffset, rgbaData + srcOffset, width * 4);
+        }
+
+        // Calculate UV coordinates
+        float atlasSize = (float)m_textureAtlas.atlasSize;
+        TextureHandle handle;
+        handle.u0 = (float)packX / atlasSize;
+        handle.v0 = (float)packY / atlasSize;
+        handle.u1 = (float)(packX + width) / atlasSize;
+        handle.v1 = (float)(packY + height) / atlasSize;
+        handle.width = (float)width;
+        handle.height = (float)height;
+        handle.valid = true;
+
+        // Store handle and return ID
+        uint32_t textureId = m_nextTextureId++;
+        m_textures[textureId] = handle;
+
+        m_textureAtlas.needsUpload = true;
+        return textureId;
+    }
+
+    inline uint32_t Context::RegisterTextureFromMemory(const void* data, size_t dataSize) {
+        if (!data || dataSize == 0) return 0;
+
+        // Lazy-init WIC factory (fast path for subsequent calls)
+        if (!m_wicFactory) {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                    CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_wicFactory)))) {
+                return 0;
+            }
+        }
+
+        // Create stream from memory (no copy - wraps existing buffer)
+        ComPtr<IWICStream> stream;
+        if (FAILED(m_wicFactory->CreateStream(&stream))) return 0;
+        if (FAILED(stream->InitializeFromMemory((BYTE*)data, (DWORD)dataSize))) return 0;
+
+        // Create decoder (auto-detects format: PNG/JPEG/BMP/WEBP/GIF/TIFF)
+        ComPtr<IWICBitmapDecoder> decoder;
+        if (FAILED(m_wicFactory->CreateDecoderFromStream(stream.ptr, nullptr,
+                WICDecodeMetadataCacheOnDemand, &decoder))) return 0;
+
+        // Get first frame
+        ComPtr<IWICBitmapFrameDecode> frame;
+        if (FAILED(decoder->GetFrame(0, &frame))) return 0;
+
+        // Convert to 32bpp RGBA
+        ComPtr<IWICFormatConverter> converter;
+        if (FAILED(m_wicFactory->CreateFormatConverter(&converter))) return 0;
+        if (FAILED(converter->Initialize(frame.ptr, GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return 0;
+
+        // Get dimensions and copy pixels using reusable decode buffer
+        UINT width, height;
+        converter->GetSize(&width, &height);
+
+        size_t pixelSize = (size_t)width * height * 4;
+        uint8_t* pixels = EnsureImageBuffer(pixelSize);
+        if (!pixels) return 0;
+        if (FAILED(converter->CopyPixels(nullptr, width * 4,
+                (UINT)pixelSize, pixels))) return 0;
+
+        // All COM objects auto-released by ComPtr destructors
+        return RegisterTexture(pixels, (int)width, (int)height);
+    }
+
+    inline void Context::UnregisterTexture(uint32_t textureId) {
+        auto it = m_textures.find(textureId);
+        if (it != m_textures.end()) {
+            it->second.valid = false;
+        }
+    }
+
+    inline void Context::ClearTextureAtlas() {
+        // Reset packer and clear texture map
+        m_textureAtlas.packer = RectPacker(m_textureAtlas.atlasSize, m_textureAtlas.atlasSize);
+        m_textures.clear();
+        m_nextTextureId = 1;
+
+        // Clear animated textures as well (their frames are in the atlas)
+        m_animatedTextures.clear();
+        m_nextAnimatedTextureId = 1;
+
+        // Zero out CPU data (RGBA = 4 bytes per pixel)
+        memset(m_textureAtlas.cpuData.get(), 0, (size_t)m_textureAtlas.atlasSize * m_textureAtlas.atlasSize * 4);
+        m_textureAtlas.needsUpload = true;
+    }
+
+    inline void Context::DrawTexture(uint32_t textureId, float x, float y, float w, float h, Color tint) {
+        auto it = m_textures.find(textureId);
+        if (it == m_textures.end() || !it->second.valid) return;
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;
+
+        const TextureHandle& tex = it->second;
+        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+        uint32_t c = tint.Pack();
+        uint32_t params = PACK_PARAMS(2);  // Texture primitive type
+
+        float x1 = x + w, y1 = y + h;
+
+        v[0] = { x,  y,  tex.u0, tex.v0, c, 0, params };
+        v[1] = { x1, y,  tex.u1, tex.v0, c, 0, params };
+        v[2] = { x1, y1, tex.u1, tex.v1, c, 0, params };
+        v[3] = { x,  y,  tex.u0, tex.v0, c, 0, params };
+        v[4] = { x1, y1, tex.u1, tex.v1, c, 0, params };
+        v[5] = { x,  y1, tex.u0, tex.v1, c, 0, params };
+
+        frame.writeOffset += 6;
+    }
+
+    inline void Context::DrawTextureRect(uint32_t textureId, float x, float y, float w, float h,
+                                         float srcX, float srcY, float srcW, float srcH, Color tint) {
+        auto it = m_textures.find(textureId);
+        if (it == m_textures.end() || !it->second.valid) return;
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;
+
+        const TextureHandle& tex = it->second;
+        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+        uint32_t c = tint.Pack();
+        uint32_t params = PACK_PARAMS(2);  // Texture primitive type
+
+        // Calculate source rect UVs within the texture's atlas region
+        float texW = tex.width;
+        float texH = tex.height;
+
+        // Convert source rect to UV offsets within texture
+        float su0 = tex.u0 + (srcX / texW) * (tex.u1 - tex.u0);
+        float sv0 = tex.v0 + (srcY / texH) * (tex.v1 - tex.v0);
+        float su1 = tex.u0 + ((srcX + srcW) / texW) * (tex.u1 - tex.u0);
+        float sv1 = tex.v0 + ((srcY + srcH) / texH) * (tex.v1 - tex.v0);
+
+        float x1 = x + w, y1 = y + h;
+
+        v[0] = { x,  y,  su0, sv0, c, 0, params };
+        v[1] = { x1, y,  su1, sv0, c, 0, params };
+        v[2] = { x1, y1, su1, sv1, c, 0, params };
+        v[3] = { x,  y,  su0, sv0, c, 0, params };
+        v[4] = { x1, y1, su1, sv1, c, 0, params };
+        v[5] = { x,  y1, su0, sv1, c, 0, params };
+
+        frame.writeOffset += 6;
+    }
+
+    inline void Context::DrawMaskAlpha(uint32_t textureId, float x, float y, float w, float h, Color color) {
+        auto it = m_textures.find(textureId);
+        if (it == m_textures.end() || !it->second.valid) return;
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;
+
+        const TextureHandle& tex = it->second;
+        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(3);  // Alpha mask primitive type
+
+        float x1 = x + w, y1 = y + h;
+
+        v[0] = { x,  y,  tex.u0, tex.v0, c, 0, params };
+        v[1] = { x1, y,  tex.u1, tex.v0, c, 0, params };
+        v[2] = { x1, y1, tex.u1, tex.v1, c, 0, params };
+        v[3] = { x,  y,  tex.u0, tex.v0, c, 0, params };
+        v[4] = { x1, y1, tex.u1, tex.v1, c, 0, params };
+        v[5] = { x,  y1, tex.u0, tex.v1, c, 0, params };
+
+        frame.writeOffset += 6;
+    }
+
+    inline void Context::DrawMaskLuminance(uint32_t textureId, float x, float y, float w, float h, Color color) {
+        auto it = m_textures.find(textureId);
+        if (it == m_textures.end() || !it->second.valid) return;
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;
+
+        const TextureHandle& tex = it->second;
+        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(4);  // Luminance mask primitive type
+
+        float x1 = x + w, y1 = y + h;
+
+        v[0] = { x,  y,  tex.u0, tex.v0, c, 0, params };
+        v[1] = { x1, y,  tex.u1, tex.v0, c, 0, params };
+        v[2] = { x1, y1, tex.u1, tex.v1, c, 0, params };
+        v[3] = { x,  y,  tex.u0, tex.v0, c, 0, params };
+        v[4] = { x1, y1, tex.u1, tex.v1, c, 0, params };
+        v[5] = { x,  y1, tex.u0, tex.v1, c, 0, params };
+
+        frame.writeOffset += 6;
+    }
+
+    // ============================================================================
+    // ANIMATED TEXTURE API IMPLEMENTATION
+    // ============================================================================
+
+    inline uint32_t Context::RegisterAnimatedTextureFromMemory(const void* data, size_t dataSize) {
+        if (!data || dataSize == 0) return 0;
+
+        // Lazy-init WIC factory
+        if (!m_wicFactory) {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                    CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_wicFactory)))) {
+                return 0;
+            }
+        }
+
+        // Create stream from memory
+        ComPtr<IWICStream> stream;
+        if (FAILED(m_wicFactory->CreateStream(&stream))) return 0;
+        if (FAILED(stream->InitializeFromMemory((BYTE*)data, (DWORD)dataSize))) return 0;
+
+        // Create decoder
+        ComPtr<IWICBitmapDecoder> decoder;
+        if (FAILED(m_wicFactory->CreateDecoderFromStream(stream.ptr, nullptr,
+                WICDecodeMetadataCacheOnDemand, &decoder))) return 0;
+
+        // Get frame count
+        UINT frameCount = 0;
+        if (FAILED(decoder->GetFrameCount(&frameCount)) || frameCount == 0) return 0;
+
+        AnimatedTextureHandle anim = {};
+        anim.frameCount = 0;
+        anim.loopCount = 0;  // Default infinite loop
+        anim.currentTime = 0.0;
+        anim.currentFrame = 0;
+        anim.loopCounter = 0;
+        anim.playing = true;
+        anim.valid = true;
+
+        // Limit frames to MAX_ANIMATION_FRAMES
+        UINT maxFrames = (frameCount < MAX_ANIMATION_FRAMES) ? frameCount : MAX_ANIMATION_FRAMES;
+
+        // Process each frame
+        for (UINT i = 0; i < maxFrames; i++) {
+            ComPtr<IWICBitmapFrameDecode> frame;
+            if (FAILED(decoder->GetFrame(i, &frame))) continue;
+
+            // Get frame delay from metadata
+            uint32_t delay = 100;  // Default 100ms
+            ComPtr<IWICMetadataQueryReader> metaReader;
+            if (SUCCEEDED(frame->GetMetadataQueryReader(&metaReader))) {
+                PROPVARIANT propVar;
+                PropVariantInit(&propVar);
+                // GIF delay is in 1/100th seconds
+                if (SUCCEEDED(metaReader->GetMetadataByName(L"/grctlext/Delay", &propVar))) {
+                    if (propVar.vt == VT_UI2) {
+                        delay = propVar.uiVal * 10;  // Convert to milliseconds
+                        if (delay == 0) delay = 100;  // GIF spec: 0 means use default
+                    }
+                    PropVariantClear(&propVar);
+                }
+            }
+
+            // Convert to RGBA
+            ComPtr<IWICFormatConverter> converter;
+            if (FAILED(m_wicFactory->CreateFormatConverter(&converter))) continue;
+            if (FAILED(converter->Initialize(frame.ptr, GUID_WICPixelFormat32bppRGBA,
+                    WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) continue;
+
+            UINT width, height;
+            converter->GetSize(&width, &height);
+
+            // Store dimensions from first frame
+            if (i == 0) {
+                anim.width = (float)width;
+                anim.height = (float)height;
+            }
+
+            // Use reusable decode buffer instead of allocating per-frame
+            size_t pixelSize = (size_t)width * height * 4;
+            uint8_t* pixels = EnsureImageBuffer(pixelSize);
+            if (!pixels) continue;
+            if (FAILED(converter->CopyPixels(nullptr, width * 4,
+                    (UINT)pixelSize, pixels))) continue;
+
+            // Register frame as regular texture
+            uint32_t frameId = RegisterTexture(pixels, (int)width, (int)height);
+            if (frameId == 0) continue;
+
+            anim.frameIds[anim.frameCount] = frameId;
+            anim.delays[anim.frameCount] = delay;
+            anim.frameCount++;
+        }
+
+        if (anim.frameCount == 0) return 0;
+
+        // Store and return ID
+        uint32_t animId = m_nextAnimatedTextureId++;
+        m_animatedTextures[animId] = std::move(anim);
+        return animId;
+    }
+
+    inline void Context::DrawAnimatedTexture(uint32_t animId, float x, float y, float w, float h,
+                                             float deltaTime, Color tint) {
+        auto it = m_animatedTextures.find(animId);
+        if (it == m_animatedTextures.end() || !it->second.valid) return;
+
+        AnimatedTextureHandle& anim = it->second;
+
+        // Advance time if playing
+        if (anim.playing && deltaTime > 0.0f) {
+            anim.currentTime += deltaTime * 1000.0;  // Convert to milliseconds
+
+            // Calculate total duration for current loop
+            double frameEndTime = 0.0;
+            for (uint32_t i = 0; i <= anim.currentFrame && i < anim.frameCount; i++) {
+                frameEndTime += anim.delays[i];
+            }
+
+            // Advance frames
+            while (anim.currentTime >= frameEndTime && anim.currentFrame < anim.frameCount) {
+                anim.currentFrame++;
+                if (anim.currentFrame >= anim.frameCount) {
+                    // Loop or stop
+                    if (anim.loopCount == 0 || anim.loopCounter < anim.loopCount - 1) {
+                        anim.currentFrame = 0;
+                        anim.currentTime = 0.0;
+                        anim.loopCounter++;
+                        frameEndTime = anim.delays[0];
+                    } else {
+                        anim.currentFrame = anim.frameCount - 1;
+                        anim.playing = false;
+                        break;
+                    }
+                } else {
+                    frameEndTime += anim.delays[anim.currentFrame];
+                }
+            }
+        }
+
+        // Draw current frame
+        if (anim.currentFrame < anim.frameCount) {
+            DrawTexture(anim.frameIds[anim.currentFrame], x, y, w, h, tint);
+        }
+    }
+
+    inline void Context::SetAnimationTime(uint32_t animId, float timeSeconds) {
+        auto it = m_animatedTextures.find(animId);
+        if (it == m_animatedTextures.end() || !it->second.valid) return;
+
+        AnimatedTextureHandle& anim = it->second;
+        double timeMs = timeSeconds * 1000.0;
+
+        // Calculate total duration
+        double totalDuration = 0.0;
+        for (uint32_t i = 0; i < anim.frameCount; i++) totalDuration += anim.delays[i];
+
+        // Wrap time for looping
+        if (totalDuration > 0 && (anim.loopCount == 0 || timeMs < totalDuration * anim.loopCount)) {
+            timeMs = fmod(timeMs, totalDuration);
+        }
+
+        // Find corresponding frame
+        anim.currentTime = timeMs;
+        anim.currentFrame = 0;
+        double accumulated = 0.0;
+        for (uint32_t i = 0; i < anim.frameCount; i++) {
+            accumulated += anim.delays[i];
+            if (timeMs < accumulated) {
+                anim.currentFrame = i;
+                break;
+            }
+            if (i == anim.frameCount - 1) {
+                anim.currentFrame = i;
+            }
+        }
+    }
+
+    inline void Context::ResetAnimation(uint32_t animId) {
+        auto it = m_animatedTextures.find(animId);
+        if (it == m_animatedTextures.end() || !it->second.valid) return;
+
+        it->second.currentTime = 0.0;
+        it->second.currentFrame = 0;
+        it->second.loopCounter = 0;
+        it->second.playing = true;
+    }
+
+    inline void Context::SetAnimationPlaying(uint32_t animId, bool playing) {
+        auto it = m_animatedTextures.find(animId);
+        if (it == m_animatedTextures.end() || !it->second.valid) return;
+        it->second.playing = playing;
+    }
+
+    inline uint32_t Context::GetAnimationFrameCount(uint32_t animId) {
+        auto it = m_animatedTextures.find(animId);
+        if (it == m_animatedTextures.end() || !it->second.valid) return 0;
+        return it->second.frameCount;
+    }
+
+    inline uint32_t Context::GetAnimationCurrentFrame(uint32_t animId) {
+        auto it = m_animatedTextures.find(animId);
+        if (it == m_animatedTextures.end() || !it->second.valid) return 0;
+        return it->second.currentFrame;
+    }
+
+    inline float Context::GetAnimationDuration(uint32_t animId) {
+        auto it = m_animatedTextures.find(animId);
+        if (it == m_animatedTextures.end() || !it->second.valid) return 0.0f;
+
+        uint32_t totalMs = 0;
+        for (uint32_t i = 0; i < it->second.frameCount; i++) totalMs += it->second.delays[i];
+        return totalMs / 1000.0f;
+    }
+
+    inline void Context::UnregisterAnimatedTexture(uint32_t animId) {
+        auto it = m_animatedTextures.find(animId);
+        if (it == m_animatedTextures.end()) return;
+
+        // Unregister all frame textures
+        for (uint32_t i = 0; i < it->second.frameCount; i++) {
+            UnregisterTexture(it->second.frameIds[i]);
+        }
+
+        it->second.valid = false;
+        it->second.frameCount = 0;
     }
 
     #undef PACK_PARAMS  // Clean up macro
