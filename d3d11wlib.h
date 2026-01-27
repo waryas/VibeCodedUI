@@ -154,7 +154,7 @@ namespace MinimalD3D11 {
 
         // Draw texture with source rect (for sprite sheets)
         void DrawTextureRect(uint32_t textureId, float x, float y, float w, float h,
-                             float srcX, float srcY, float srcW, float srcH, Color tint = Color(255, 255, 255, 255));
+            float srcX, float srcY, float srcW, float srcH, Color tint = Color(255, 255, 255, 255));
 
         // Draw mask using texture's alpha channel, apply solid color
         void DrawMaskAlpha(uint32_t textureId, float x, float y, float w, float h, Color color);
@@ -165,7 +165,7 @@ namespace MinimalD3D11 {
         // Draw mask with outline (shader-based edge detection)
         // thickness: outline width in pixels (0.5 - 4.0, clamped)
         void DrawMaskAlphaOutline(uint32_t textureId, float x, float y, float w, float h,
-                                  Color maskColor, Color outlineColor, float thickness = 1.0f);
+            Color maskColor, Color outlineColor, float thickness = 1.0f);
 
         // ============================================================================
         // ANIMATED TEXTURE API - GIF support with auto-animation
@@ -178,7 +178,7 @@ namespace MinimalD3D11 {
         // Draw animated texture (auto-advances frames based on deltaTime)
         // deltaTime = seconds since last frame (e.g., 1.0/60.0 for 60fps)
         void DrawAnimatedTexture(uint32_t animId, float x, float y, float w, float h,
-                                 float deltaTime, Color tint = Color(255, 255, 255, 255));
+            float deltaTime, Color tint = Color(255, 255, 255, 255));
 
         // Set animation playback time directly (in seconds)
         void SetAnimationTime(uint32_t animId, float timeSeconds);
@@ -710,8 +710,11 @@ float4 main(PS_INPUT input) : SV_TARGET {
     float edgeBlend = smoothstep(0.0, 0.2, a) * smoothstep(1.0, 0.8, a);
     float textAlpha = lerp(sharpened, a, edgeBlend * blendAmount);
 
-    // Outline alpha (slightly reduced to not overpower text)
-    float outlineAlpha = alphas.r * 0.9;
+    // Adaptive outline strength: proportional to font size
+    //   Large text (low screenScale): stronger outline (1.0)
+    //   Small text (high screenScale): softer outline (0.75) - visible but not overwhelming
+    float outlineStrength = lerp(1.0, 0.75, saturate(screenScale * 8.0));
+    float outlineAlpha = alphas.r * outlineStrength;
 
     // Proper premultiplied alpha compositing: text over outline
     // text layer: textColor * textAlpha
@@ -1129,7 +1132,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
         // Get character dimensions and metrics
         // Handle surrogate pairs for characters > 0xFFFF (emojis, etc.)
-        wchar_t chBuf[3] = {0};
+        wchar_t chBuf[3] = { 0 };
         int chLen = 1;
         if (key.charCode > 0xFFFF) {
             // Encode as UTF-16 surrogate pair
@@ -1137,7 +1140,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
             chBuf[0] = (wchar_t)(0xD800 + (cp >> 10));      // High surrogate
             chBuf[1] = (wchar_t)(0xDC00 + (cp & 0x3FF));    // Low surrogate
             chLen = 2;
-        } else {
+        }
+        else {
             chBuf[0] = (wchar_t)key.charCode;
         }
 
@@ -1396,7 +1400,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 fc.cachedFontName == fontName) {
                 GlyphInfo* cached = fc.glyphTable[charCode];
                 if (cached) return cached;  // Ultra-fast cache hit
-            } else {
+            }
+            else {
                 // Font params changed - invalidate fast cache
                 fc.cachedFontName = fontName;
                 fc.cachedFontSize = fontSize;
@@ -1483,7 +1488,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
     // Helper: Pack primitive type (0=shape, 1=text) with current clip rect index
     // Format: [8 bits: primitive type][4 bits: clip index][20 bits: reserved]
     // Uses the current active clip index from the stack (0 if no clip active)
-    #define PACK_PARAMS(primType) ((primType) | ((uint32_t)(m_clipStackDepth > 0 ? m_clipIndexStack[m_clipStackDepth - 1] : 0) << 8))
+#define PACK_PARAMS(primType) ((primType) | ((uint32_t)(m_clipStackDepth > 0 ? m_clipIndexStack[m_clipStackDepth - 1] : 0) << 8))
 
     __forceinline void Context::DrawRect(float x, float y, float w, float h, Color color) {
         FrameContext& frame = m_frames[m_currentFrame];
@@ -1543,18 +1548,18 @@ float4 main(PS_INPUT input) : SV_TARGET {
             UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
 
             // Top AA strip (2 tris) - fades from solid to transparent
-            v[0]  = { x0 + nx * halfThickness, y0 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
-            v[1]  = { x0 + nx * outerHalf, y0 + ny * outerHalf, 1.0f, aaFlag, c, 0, params };
-            v[2]  = { x1 + nx * outerHalf, y1 + ny * outerHalf, 1.0f, aaFlag, c, 0, params };
-            v[3]  = { x0 + nx * halfThickness, y0 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
-            v[4]  = { x1 + nx * outerHalf, y1 + ny * outerHalf, 1.0f, aaFlag, c, 0, params };
-            v[5]  = { x1 + nx * halfThickness, y1 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[0] = { x0 + nx * halfThickness, y0 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[1] = { x0 + nx * outerHalf, y0 + ny * outerHalf, 1.0f, aaFlag, c, 0, params };
+            v[2] = { x1 + nx * outerHalf, y1 + ny * outerHalf, 1.0f, aaFlag, c, 0, params };
+            v[3] = { x0 + nx * halfThickness, y0 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[4] = { x1 + nx * outerHalf, y1 + ny * outerHalf, 1.0f, aaFlag, c, 0, params };
+            v[5] = { x1 + nx * halfThickness, y1 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
 
             // Solid middle quad (2 tris) - fully opaque
-            v[6]  = { x0 - nx * halfThickness, y0 - ny * halfThickness, solidDist, aaFlag, c, 0, params };
-            v[7]  = { x0 + nx * halfThickness, y0 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
-            v[8]  = { x1 + nx * halfThickness, y1 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
-            v[9]  = { x0 - nx * halfThickness, y0 - ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[6] = { x0 - nx * halfThickness, y0 - ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[7] = { x0 + nx * halfThickness, y0 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[8] = { x1 + nx * halfThickness, y1 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
+            v[9] = { x0 - nx * halfThickness, y0 - ny * halfThickness, solidDist, aaFlag, c, 0, params };
             v[10] = { x1 + nx * halfThickness, y1 + ny * halfThickness, solidDist, aaFlag, c, 0, params };
             v[11] = { x1 - nx * halfThickness, y1 - ny * halfThickness, solidDist, aaFlag, c, 0, params };
 
@@ -1567,7 +1572,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
             v[17] = { x0 - nx * halfThickness, y0 - ny * halfThickness, solidDist, aaFlag, c, 0, params };
 
             frame.writeOffset += 18;
-        } else if (m_shapeAA) {
+        }
+        else if (m_shapeAA) {
             // Thin line AA: use same 3-strip approach as thick lines for smooth edges
             // This gives proper gradient from solid center to transparent edges
             if (frame.writeOffset + 18 > MAX_VERTICES) return;
@@ -1580,18 +1586,18 @@ float4 main(PS_INPUT input) : SV_TARGET {
             UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
 
             // Top AA strip - fades from solid (center) to transparent (edge)
-            v[0]  = { x0 + nx * halfCore, y0 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
-            v[1]  = { x0 + nx * halfOuter, y0 + ny * halfOuter, 1.0f, aaFlag, c, 0, params };
-            v[2]  = { x1 + nx * halfOuter, y1 + ny * halfOuter, 1.0f, aaFlag, c, 0, params };
-            v[3]  = { x0 + nx * halfCore, y0 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
-            v[4]  = { x1 + nx * halfOuter, y1 + ny * halfOuter, 1.0f, aaFlag, c, 0, params };
-            v[5]  = { x1 + nx * halfCore, y1 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[0] = { x0 + nx * halfCore, y0 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[1] = { x0 + nx * halfOuter, y0 + ny * halfOuter, 1.0f, aaFlag, c, 0, params };
+            v[2] = { x1 + nx * halfOuter, y1 + ny * halfOuter, 1.0f, aaFlag, c, 0, params };
+            v[3] = { x0 + nx * halfCore, y0 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[4] = { x1 + nx * halfOuter, y1 + ny * halfOuter, 1.0f, aaFlag, c, 0, params };
+            v[5] = { x1 + nx * halfCore, y1 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
 
             // Solid center quad
-            v[6]  = { x0 - nx * halfCore, y0 - ny * halfCore, 0.0f, aaFlag, c, 0, params };
-            v[7]  = { x0 + nx * halfCore, y0 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
-            v[8]  = { x1 + nx * halfCore, y1 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
-            v[9]  = { x0 - nx * halfCore, y0 - ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[6] = { x0 - nx * halfCore, y0 - ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[7] = { x0 + nx * halfCore, y0 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[8] = { x1 + nx * halfCore, y1 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
+            v[9] = { x0 - nx * halfCore, y0 - ny * halfCore, 0.0f, aaFlag, c, 0, params };
             v[10] = { x1 + nx * halfCore, y1 + ny * halfCore, 0.0f, aaFlag, c, 0, params };
             v[11] = { x1 - nx * halfCore, y1 - ny * halfCore, 0.0f, aaFlag, c, 0, params };
 
@@ -1604,7 +1610,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
             v[17] = { x0 - nx * halfCore, y0 - ny * halfCore, 0.0f, aaFlag, c, 0, params };
 
             frame.writeOffset += 18;
-        } else {
+        }
+        else {
             // No AA: Simple quad
             if (frame.writeOffset + 6 > MAX_VERTICES) return;
 
@@ -1682,7 +1689,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v += 9;
             }
             frame.writeOffset += segments * 9;
-        } else {
+        }
+        else {
             // No AA - simple triangle fan
             if (frame.writeOffset + segments * 3 > MAX_VERTICES) return;
             UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
@@ -1768,7 +1776,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v += 18;
             }
             frame.writeOffset += segments * 18;
-        } else if (m_shapeAA) {
+        }
+        else if (m_shapeAA) {
             // Thin outline AA: use same 3-strip approach as thick outlines for smooth gradient edges
             // This gives proper gradient from solid center to transparent edges (smooth/round look)
             if (frame.writeOffset + segments * 18 > MAX_VERTICES) return;
@@ -1829,7 +1838,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v += 18;
             }
             frame.writeOffset += segments * 18;
-        } else {
+        }
+        else {
             // No AA: Simple ring
             if (frame.writeOffset + segments * 6 > MAX_VERTICES) return;
 
@@ -2353,7 +2363,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v += 18;
             }
             frame.writeOffset += segments * 18;
-        } else {
+        }
+        else {
             // No AA or thin arc: Simple ring without expansion
             if (frame.writeOffset + segments * 6 > MAX_VERTICES) return;
 
@@ -2673,9 +2684,9 @@ float4 main(PS_INPUT input) : SV_TARGET {
         if (nextFrame.gpuBusy) {
             // Poll for GPU completion (should be instant with triple buffering)
             BOOL data = FALSE;
-           // while (m_context->GetData(nextFrame.fence, &data, sizeof(BOOL), 0) != S_OK || !data) {
-            //    _mm_pause();
-           // }
+            // while (m_context->GetData(nextFrame.fence, &data, sizeof(BOOL), 0) != S_OK || !data) {
+             //    _mm_pause();
+            // }
             nextFrame.gpuBusy = false;
         }
 
@@ -2830,7 +2841,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
         if (!m_wicFactory) {
             CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
-                    CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_wicFactory)))) {
+                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_wicFactory)))) {
                 return 0;
             }
         }
@@ -2843,7 +2854,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
         // Create decoder (auto-detects format: PNG/JPEG/BMP/WEBP/GIF/TIFF)
         ComPtr<IWICBitmapDecoder> decoder;
         if (FAILED(m_wicFactory->CreateDecoderFromStream(stream.ptr, nullptr,
-                WICDecodeMetadataCacheOnDemand, &decoder))) return 0;
+            WICDecodeMetadataCacheOnDemand, &decoder))) return 0;
 
         // Get first frame
         ComPtr<IWICBitmapFrameDecode> frame;
@@ -2853,7 +2864,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
         ComPtr<IWICFormatConverter> converter;
         if (FAILED(m_wicFactory->CreateFormatConverter(&converter))) return 0;
         if (FAILED(converter->Initialize(frame.ptr, GUID_WICPixelFormat32bppRGBA,
-                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return 0;
+            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return 0;
 
         // Get dimensions and copy pixels using reusable decode buffer
         UINT width, height;
@@ -2863,7 +2874,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
         uint8_t* pixels = EnsureImageBuffer(pixelSize);
         if (!pixels) return 0;
         if (FAILED(converter->CopyPixels(nullptr, width * 4,
-                (UINT)pixelSize, pixels))) return 0;
+            (UINT)pixelSize, pixels))) return 0;
 
         // All COM objects auto-released by ComPtr destructors
         return RegisterTexture(pixels, (int)width, (int)height);
@@ -2916,7 +2927,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
     }
 
     inline void Context::DrawTextureRect(uint32_t textureId, float x, float y, float w, float h,
-                                         float srcX, float srcY, float srcW, float srcH, Color tint) {
+        float srcX, float srcY, float srcW, float srcH, Color tint) {
         auto it = m_textures.find(textureId);
         if (it == m_textures.end() || !it->second.valid) return;
 
@@ -2999,7 +3010,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
     }
 
     inline void Context::DrawMaskAlphaOutline(uint32_t textureId, float x, float y, float w, float h,
-                                              Color maskColor, Color outlineColor, float thickness) {
+        Color maskColor, Color outlineColor, float thickness) {
         auto it = m_textures.find(textureId);
         if (it == m_textures.end() || !it->second.valid) return;
 
@@ -3043,7 +3054,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
         if (!m_wicFactory) {
             CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
-                    CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_wicFactory)))) {
+                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&m_wicFactory)))) {
                 return 0;
             }
         }
@@ -3056,7 +3067,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
         // Create decoder
         ComPtr<IWICBitmapDecoder> decoder;
         if (FAILED(m_wicFactory->CreateDecoderFromStream(stream.ptr, nullptr,
-                WICDecodeMetadataCacheOnDemand, &decoder))) return 0;
+            WICDecodeMetadataCacheOnDemand, &decoder))) return 0;
 
         // Get frame count
         UINT frameCount = 0;
@@ -3099,7 +3110,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
             ComPtr<IWICFormatConverter> converter;
             if (FAILED(m_wicFactory->CreateFormatConverter(&converter))) continue;
             if (FAILED(converter->Initialize(frame.ptr, GUID_WICPixelFormat32bppRGBA,
-                    WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) continue;
+                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) continue;
 
             UINT width, height;
             converter->GetSize(&width, &height);
@@ -3115,7 +3126,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
             uint8_t* pixels = EnsureImageBuffer(pixelSize);
             if (!pixels) continue;
             if (FAILED(converter->CopyPixels(nullptr, width * 4,
-                    (UINT)pixelSize, pixels))) continue;
+                (UINT)pixelSize, pixels))) continue;
 
             // Register frame as regular texture
             uint32_t frameId = RegisterTexture(pixels, (int)width, (int)height);
@@ -3135,7 +3146,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
     }
 
     inline void Context::DrawAnimatedTexture(uint32_t animId, float x, float y, float w, float h,
-                                             float deltaTime, Color tint) {
+        float deltaTime, Color tint) {
         auto it = m_animatedTextures.find(animId);
         if (it == m_animatedTextures.end() || !it->second.valid) return;
 
@@ -3161,12 +3172,14 @@ float4 main(PS_INPUT input) : SV_TARGET {
                         anim.currentTime = 0.0;
                         anim.loopCounter++;
                         frameEndTime = anim.delays[0];
-                    } else {
+                    }
+                    else {
                         anim.currentFrame = anim.frameCount - 1;
                         anim.playing = false;
                         break;
                     }
-                } else {
+                }
+                else {
                     frameEndTime += anim.delays[anim.currentFrame];
                 }
             }
@@ -3260,9 +3273,9 @@ float4 main(PS_INPUT input) : SV_TARGET {
         it->second.frameCount = 0;
     }
 
-    #undef PACK_PARAMS  // Clean up macro
+#undef PACK_PARAMS  // Clean up macro
 
 } // namespace MinimalD3D11
 
 
-inline MinimalD3D11::Context *g_draw;
+inline MinimalD3D11::Context* g_draw;
