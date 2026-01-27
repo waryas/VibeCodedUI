@@ -93,6 +93,9 @@ namespace MinimalD3D11 {
         // Enable/disable shape antialiasing (default: on for quality)
         void SetShapeAntialiasing(bool enabled) { m_shapeAA = enabled; }
 
+        // Enable/disable text pixel snapping (default: on for sharp static text, disable for smooth animations)
+        void SetTextPixelSnapping(bool enabled) { m_textPixelSnap = enabled; }
+
         // Shape drawing
         void DrawRect(float x, float y, float w, float h, Color color);
         void DrawRectOutline(float x, float y, float w, float h, float thickness, Color color);
@@ -107,6 +110,7 @@ namespace MinimalD3D11 {
 
         // Measure text width (useful for alignment calculations)
         float MeasureText(const char* text, const char* fontName, int fontSize, float outlineThickness = 0.0f);
+        float MeasureTextHeight(const char* fontName, int fontSize, float outlineThickness = 0.0f);
 
         // Draw text with fixed character spacing (for monospace editors with mixed-width chars like emojis)
         void DrawTextMonospace(const char* text, float x, float y, const char* fontName, int fontSize, float charWidth, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f);
@@ -157,6 +161,11 @@ namespace MinimalD3D11 {
 
         // Draw mask using texture luminance as alpha (for non-alpha images)
         void DrawMaskLuminance(uint32_t textureId, float x, float y, float w, float h, Color color);
+
+        // Draw mask with outline (shader-based edge detection)
+        // thickness: outline width in pixels (0.5 - 4.0, clamped)
+        void DrawMaskAlphaOutline(uint32_t textureId, float x, float y, float w, float h,
+                                  Color maskColor, Color outlineColor, float thickness = 1.0f);
 
         // ============================================================================
         // ANIMATED TEXTURE API - GIF support with auto-animation
@@ -258,7 +267,7 @@ namespace MinimalD3D11 {
             std::string fontName;
             int fontSize;
             uint32_t charCode;
-            int outlineThickness;  // Quantized to integer pixels
+            int outlineThickness;  // Quantized to 0.25px increments (value * 4)
 
             bool operator==(const GlyphKey& o) const {
                 return fontName == o.fontName && fontSize == o.fontSize &&
@@ -442,6 +451,7 @@ namespace MinimalD3D11 {
         bool m_textAA = false;
         bool m_textAADirty = true;  // Track if sampler needs update
         bool m_shapeAA = true;  // Enable SDF anti-aliasing for shapes by default
+        bool m_textPixelSnap = true;  // Pixel-snap text for sharpness (disable for smooth animations)
         bool m_stateInitialized = false;
 
         // Scissor state (legacy)
@@ -537,10 +547,8 @@ VS_OUTPUT main(VS_INPUT input) {
     output.color = input.color;
     output.outlineColor = input.outlineColor;
 
-    // Extract and pack: primitiveType (bits 0-7) and clipIndex (bits 8-11)
-    uint primitiveType = input.params & 0xFF;
-    uint clipIndex = (input.params >> 8) & 0xF;
-    output.packedParams = primitiveType | (clipIndex << 8);
+    // Pass through all param bits: primitiveType (0-7), clipIndex (8-11), thickness (12-14), AA flag (15)
+    output.packedParams = input.params;
 
     return output;
 }
@@ -593,64 +601,127 @@ float4 main(PS_INPUT input) : SV_TARGET {
         float dist = input.uv.x;
         float aaEnabled = input.uv.y;
 
-        // No AA - return solid color
+        // No AA - return solid color (premultiplied)
         if (aaEnabled < 0.5) {
-            return input.color;
+            return float4(input.color.rgb * input.color.a, input.color.a);
         }
 
-        // AA enabled: crisp edge with ~1px smooth falloff
-        // dist 0.0-0.85 = fully solid, 0.85-1.0 = smooth fade
+        // Gradient-based AA using L2 norm (cleaner than fwidth's L1)
+        // Based on: https://drewcassidy.me/2020/06/26/sdf-antialiasing/
+        float2 grad = float2(ddx(dist), ddy(dist));
+        float gradLen = length(grad);
 
-        if (dist > 0.85) {
-            float alpha = smoothstep(1.0, 0.85, dist);
-            return input.color * float4(1, 1, 1, alpha);
+        // Solid interior - skip AA to avoid fill artifacts
+        // gradLen near 0 means we're in a flat region (interior)
+        if (dist < 0.3 && gradLen < 0.01) {
+            return float4(input.color.rgb * input.color.a, input.color.a);
         }
 
-        return input.color;
+        // Pixel distance to edge (dist=1.0 is edge)
+        float pixelDist = (1.0 - dist) / max(gradLen, 0.001);
+        float alpha = saturate(pixelDist);
+        // Steepen alpha curve to minimize semi-transparent overlap region
+        alpha = alpha * alpha * (3.0 - 2.0 * alpha);  // smoothstep-style steepening
+        // Premultiplied output: RGB * finalAlpha
+        float finalAlpha = input.color.a * alpha;
+        return float4(input.color.rgb * finalAlpha, finalAlpha);
     }
 
-    // Textured quad: sample RGBA texture atlas, multiply by tint
+    // Textured quad: sample RGBA texture atlas, multiply by tint (premultiplied)
     if (primitiveType == 2) {
         float4 tex = textureAtlas.Sample(atlasSampler, input.uv);
-        return tex * input.color;  // color = tint
+        float4 result = tex * input.color;
+        return float4(result.rgb * result.a, result.a);
     }
 
-    // Alpha mask: use texture alpha channel only, apply solid color
+    // Alpha mask: use texture alpha channel only, apply solid color (premultiplied)
     if (primitiveType == 3) {
         float4 tex = textureAtlas.Sample(atlasSampler, input.uv);
-        return float4(input.color.rgb, input.color.a * tex.a);
+        float finalAlpha = input.color.a * tex.a;
+        return float4(input.color.rgb * finalAlpha, finalAlpha);
     }
 
-    // Luminance mask: convert texture RGB to grayscale for alpha
+    // Luminance mask: convert texture RGB to grayscale for alpha (premultiplied)
     if (primitiveType == 4) {
         float4 tex = textureAtlas.Sample(atlasSampler, input.uv);
         float luma = dot(tex.rgb, float3(0.299, 0.587, 0.114));
-        return float4(input.color.rgb, input.color.a * luma);
+        float finalAlpha = input.color.a * luma;
+        return float4(input.color.rgb * finalAlpha, finalAlpha);
+    }
+
+    // Alpha mask with outline: edge detection via neighbor sampling
+    if (primitiveType == 5) {
+        // Extract thickness from bits 12-14 (0-7 maps to 0.5-4.0 pixels)
+        uint thicknessBits = (input.packedParams >> 12) & 0x7;
+        float thickness = 0.5 + thicknessBits * 0.5;
+
+        // Get UV change per screen pixel using derivatives
+        float2 pixelUV = float2(fwidth(input.uv.x), fwidth(input.uv.y));
+
+        // Sample center
+        float centerAlpha = textureAtlas.Sample(atlasSampler, input.uv).a;
+
+        // Sample 8 neighbors at thickness distance for edge detection
+        float2 offset = pixelUV * thickness;
+        float maxNeighbor = 0.0;
+        // Cardinal directions
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(-offset.x, 0)).a);
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(offset.x, 0)).a);
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(0, -offset.y)).a);
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(0, offset.y)).a);
+        // Diagonal directions (same distance for uniform outline)
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(-offset.x, -offset.y)).a);
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(offset.x, -offset.y)).a);
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(-offset.x, offset.y)).a);
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(offset.x, offset.y)).a);
+
+        // Edge detection: outline where center is transparent but neighbor is opaque
+        float outlineStrength = saturate(maxNeighbor - centerAlpha);
+
+        // Blend: outline behind, mask color on top (premultiplied)
+        float3 outColor = lerp(input.outlineColor.rgb, input.color.rgb, centerAlpha);
+        float outAlpha = max(centerAlpha * input.color.a, outlineStrength * input.outlineColor.a);
+
+        return float4(outColor * outAlpha, outAlpha);
     }
 
     // Text path (primitiveType == 1): sample atlas and blend outline behind text
     float2 alphas = megaAtlas.Sample(atlasSampler, input.uv).rg;
-    float outlineAlpha = alphas.r * 0.86;  // Reduce outline strength
-
-    // Sharpen text using sigmoid curve for solid cores + smooth edges
-    // The sigmoid pushes mid-grays toward solid, eliminating "fuzzy" appearance
-    // while the smoothstep blend preserves AA at actual glyph boundaries
-    float a = alphas.g;
-
-    // Apply sigmoid sharpening: 1/(1+exp(-k*(x-0.5)))
-    // k=8 gives good sharpness while preserving thin stroke smoothness
-    float sharpened = 1.0 / (1.0 + exp(-8.0 * (a - 0.5)));
-
-    // Smoothstep blend: preserve original AA near edges (wider range for thin strokes)
-    // This keeps the smooth anti-aliased boundary while sharpening the core
-    float blend = smoothstep(0.0, 0.2, a) * smoothstep(1.0, 0.8, a);
-    float textAlpha = lerp(sharpened, a, blend * 0.55);
 
     // Early discard for transparent text pixels
     clip((alphas.r + alphas.g) - 0.003);
 
-    // Blend outline behind text
-    return lerp(input.outlineColor * outlineAlpha, input.color, textAlpha);
+    // Adaptive sharpening based on screen-space glyph size
+    // fwidth(uv) tells us how much UV changes per pixel:
+    //   - Small fonts: high fwidth (few pixels) -> need MORE sharpening
+    //   - Large fonts: low fwidth (many pixels) -> need LESS sharpening (avoid jaggies)
+    float screenScale = length(float2(fwidth(input.uv.x), fwidth(input.uv.y)));
+
+    // Map screen scale to sigmoid steepness (k):
+    //   screenScale ~0.01 (large text) -> k=6 (soft, smooth edges)
+    //   screenScale ~0.1+ (small text) -> k=14 (sharp, crisp edges)
+    float k = lerp(6.0, 14.0, saturate(screenScale * 10.0));
+
+    float a = alphas.g;
+    float sharpened = 1.0 / (1.0 + exp(-k * (a - 0.5)));
+
+    // Adaptive blend: large text blends more original AA, small text uses more sharpening
+    float blendAmount = lerp(0.5, 0.25, saturate(screenScale * 10.0));
+    float edgeBlend = smoothstep(0.0, 0.2, a) * smoothstep(1.0, 0.8, a);
+    float textAlpha = lerp(sharpened, a, edgeBlend * blendAmount);
+
+    // Outline alpha (slightly reduced to not overpower text)
+    float outlineAlpha = alphas.r * 0.9;
+
+    // Proper premultiplied alpha compositing: text over outline
+    // text layer: textColor * textAlpha
+    // outline layer: outlineColor * outlineAlpha * (1 - textAlpha)
+    float3 textPremul = input.color.rgb * input.color.a * textAlpha;
+    float3 outlinePremul = input.outlineColor.rgb * input.outlineColor.a * outlineAlpha * (1.0 - textAlpha);
+    float3 finalRGB = textPremul + outlinePremul;
+    float finalAlpha = textAlpha * input.color.a + outlineAlpha * input.outlineColor.a * (1.0 - textAlpha);
+
+    return float4(finalRGB, finalAlpha);
 }
 )";
 
@@ -892,15 +963,18 @@ float4 main(PS_INPUT input) : SV_TARGET {
     }
 
     inline bool Context::CreatePipelineState() {
-        // Blend state for alpha blending
+        // Blend state: Premultiplied alpha with MAX alpha blending
+        // This correctly handles overlapping semi-transparent edges (AA at joints)
+        // RGB: premultiplied src + dest * (1 - src.a)
+        // Alpha: max(src.a, dest.a) - prevents accumulation artifacts
         D3D11_BLEND_DESC blendDesc = {};
         blendDesc.RenderTarget[0].BlendEnable = TRUE;
-        blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+        blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;              // Premultiplied
         blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
         blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
         blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-        blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
-        blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+        blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_MAX;       // MAX prevents joint artifacts
         blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         m_device->CreateBlendState(&blendDesc, &m_blendState);
 
@@ -1037,15 +1111,20 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
         const int supersample = 4;  // 4x supersampling for quality
 
+        // Convert quantized outline thickness (stored as value*4) back to actual pixels
+        float actualOutline = key.outlineThickness * 0.25f;
+
         // Convert font name to wide string for UTF-8 support
         wchar_t fontNameW[128];
         MultiByteToWideChar(CP_UTF8, 0, key.fontName.c_str(), -1, fontNameW, 128);
 
-        // Create font with ClearType + TrueType hinting for superior quality
-        // OUT_TT_ONLY_PRECIS forces TrueType rendering with proper grid-fitting for sharper small text
+        // Create font with grayscale AA + TrueType hinting for crisp text
+        // ANTIALIASED_QUALITY produces cleaner grayscale than CLEARTYPE_QUALITY
+        // (ClearType optimizes for RGB subpixels which don't help when converting to grayscale)
+        // OUT_TT_ONLY_PRECIS forces TrueType rendering with proper grid-fitting
         HFONT hFont = CreateFontW(key.fontSize * supersample, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
             DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fontNameW);
+            ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fontNameW);
         SelectObject(hdc, hFont);
 
         // Get character dimensions and metrics
@@ -1069,8 +1148,9 @@ float4 main(PS_INPUT input) : SV_TARGET {
         GetTextExtentPoint32W(hdc, chBuf, chLen, &size);
 
         // Simple approach: use GDI's reported size plus padding for outline
-        int renderWidth = size.cx + key.outlineThickness * 2 * supersample;
-        int renderHeight = size.cy + key.outlineThickness * 2 * supersample;
+        int outlinePadding = (int)(actualOutline * supersample + 0.5f);
+        int renderWidth = size.cx + outlinePadding * 2;
+        int renderHeight = size.cy + outlinePadding * 2;
 
         // Create bitmap
         BITMAPINFO bmi = {};
@@ -1090,8 +1170,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
         SetTextAlign(hdc, TA_LEFT | TA_TOP);
 
         // Render glyph centered with outline padding
-        int renderX = key.outlineThickness * supersample;
-        int renderY = key.outlineThickness * supersample;
+        int renderX = outlinePadding;
+        int renderY = outlinePadding;
         TextOutW(hdc, renderX, renderY, chBuf, chLen);
 
         // Use pre-allocated scratch buffers instead of heap allocation
@@ -1125,8 +1205,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
         // Generate outline channel if needed using separable dilation (O(w*h*r) instead of O(w*h*r²))
         // Two-pass approach: horizontal max, then vertical max
         memset(outlineData, 0, renderPixels);
-        if (key.outlineThickness > 0) {
-            int dilateRadius = key.outlineThickness * supersample;
+        if (actualOutline > 0.0f) {
+            int dilateRadius = outlinePadding;
             memset(tempData, 0, renderPixels);
 
             // Pass 1: Horizontal maximum filter
@@ -1305,8 +1385,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
         bool isEmoji = IsEmojiCodepoint(charCode);
         const char* effectiveFont = isEmoji ? "Segoe UI Emoji" : fontName;
 
-        // Quantize outline thickness to reduce cache size
-        int quantizedOutline = (int)(outlineThickness + 0.5f);
+        // Quantize outline thickness to 0.25px increments (multiply by 4)
+        int quantizedOutline = (int)(outlineThickness * 4.0f + 0.5f);
 
         // FAST PATH: Check ASCII cache if font params match (avoids string allocation/hashing)
         // Note: ASCII chars never use emoji font, so we can use fontName directly
@@ -1378,9 +1458,11 @@ float4 main(PS_INPUT input) : SV_TARGET {
         // bearingX: always negative outline thickness (bitmap starts left of cursor)
         // bearingY: baseline to top of bitmap
         // advanceX: full width of rendered bitmap (don't subtract outline padding to prevent overlap)
+        // Note: key.outlineThickness is stored as value*4, convert back to actual pixels
+        float actualOutlinePixels = key.outlineThickness * 0.25f;
 
-        glyph.bearingX = -(float)key.outlineThickness;
-        glyph.bearingY = (float)tm.tmAscent + (float)key.outlineThickness;
+        glyph.bearingX = -actualOutlinePixels;
+        glyph.bearingY = (float)tm.tmAscent + actualOutlinePixels;
         glyph.advanceX = (float)glyphWidth;  // Use full width for normal chars
 
         m_atlas.glyphs[key] = glyph;
@@ -1830,6 +1912,16 @@ float4 main(PS_INPUT input) : SV_TARGET {
         return width;
     }
 
+    inline float Context::MeasureTextHeight(const char* fontName, int fontSize, float outlineThickness) {
+        // Get height from a reference glyph (capital 'M' is standard for font metrics)
+        GlyphInfo* glyph = GetOrCreateGlyph(fontName, fontSize, 'M', outlineThickness);
+        if (glyph) {
+            return glyph->height;
+        }
+        // Fallback: approximate height based on font size + outline
+        return (float)fontSize + outlineThickness * 2.0f;
+    }
+
 
     inline void Context::DrawTextA(const char* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor, float outlineThickness, TextAlign align) {
         if (!text || !*text) return;
@@ -1851,9 +1943,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
         uint32_t oc = outlineColor.Pack();
         uint32_t params = PACK_PARAMS(1);  // Text primitive with clip index
 
-        // Pixel-snap the baseline Y position for sharper text
-        // This ensures all glyphs on the same line align to pixel boundaries
-        float snappedY = floorf(y + 0.5f);
+        // Optionally pixel-snap for sharper static text (disable for smooth animations)
+        float baseY = m_textPixelSnap ? floorf(y + 0.5f) : y;
 
         while (*text) {
             uint32_t codepoint = DecodeUTF8(text);
@@ -1862,10 +1953,9 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
             if (frame.writeOffset + 6 > MAX_VERTICES) break;
 
-            // Pixel-snap glyph position for maximum sharpness
-            // Round X to nearest pixel to prevent sub-pixel blur
-            float glyphX = floorf(cursorX + glyph->bearingX + 0.5f);
-            float glyphY = snappedY;
+            // Optionally pixel-snap X for sharpness (disable for smooth animations)
+            float glyphX = m_textPixelSnap ? floorf(cursorX + glyph->bearingX + 0.5f) : (cursorX + glyph->bearingX);
+            float glyphY = baseY;
             float x0 = glyphX;
             float y0 = glyphY;
             float x1 = glyphX + glyph->width;
@@ -1910,8 +2000,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
         uint32_t oc = outlineColor.Pack();
         uint32_t params = PACK_PARAMS(1);  // Text primitive with clip index
 
-        // Pixel-snap Y for sharper text
-        float snappedY = floorf(y + 0.5f);
+        // Optionally pixel-snap for sharper static text
+        float baseY = m_textPixelSnap ? floorf(y + 0.5f) : y;
 
         while (*text) {
             uint32_t codepoint = DecodeUTF8(text);
@@ -1930,9 +2020,10 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 glyphOffset = (charWidth - glyph->width) * 0.5f;
             }
 
-            // Pixel-snap X for maximum sharpness
-            float glyphX = floorf(cursorX + glyph->bearingX + glyphOffset + 0.5f);
-            float glyphY = snappedY;
+            // Optionally pixel-snap X for sharpness
+            float rawX = cursorX + glyph->bearingX + glyphOffset;
+            float glyphX = m_textPixelSnap ? floorf(rawX + 0.5f) : rawX;
+            float glyphY = baseY;
             float x0 = glyphX;
             float y0 = glyphY;
             float x1 = glyphX + glyph->width;
@@ -2436,8 +2527,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
         uint32_t params = PACK_PARAMS(1);  // Text primitive with clip index
         int charIndex = 0;
 
-        // Pixel-snap Y for sharper text
-        float snappedY = floorf(y + 0.5f);
+        // Optionally pixel-snap for sharper static text
+        float baseY = m_textPixelSnap ? floorf(y + 0.5f) : y;
 
         while (*text) {
             Color currentColor = colors[charIndex % colorCount];
@@ -2449,9 +2540,9 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
             if (frame.writeOffset + 6 > MAX_VERTICES) break;
 
-            // Pixel-snap for maximum sharpness
-            float glyphX = floorf(cursorX + glyph->bearingX + 0.5f);
-            float glyphY = snappedY;
+            // Optionally pixel-snap for sharpness
+            float glyphX = m_textPixelSnap ? floorf(cursorX + glyph->bearingX + 0.5f) : (cursorX + glyph->bearingX);
+            float glyphY = baseY;
             float x0 = glyphX;
             float y0 = glyphY;
             float x1 = glyphX + glyph->width;
@@ -2582,9 +2673,9 @@ float4 main(PS_INPUT input) : SV_TARGET {
         if (nextFrame.gpuBusy) {
             // Poll for GPU completion (should be instant with triple buffering)
             BOOL data = FALSE;
-            while (m_context->GetData(nextFrame.fence, &data, sizeof(BOOL), 0) != S_OK || !data) {
-                _mm_pause();
-            }
+           // while (m_context->GetData(nextFrame.fence, &data, sizeof(BOOL), 0) != S_OK || !data) {
+            //    _mm_pause();
+           // }
             nextFrame.gpuBusy = false;
         }
 
@@ -2869,7 +2960,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
         const TextureHandle& tex = it->second;
         UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
         uint32_t c = color.Pack();
-        uint32_t params = PACK_PARAMS(3);  // Alpha mask primitive type
+        uint32_t params = PACK_PARAMS(3);
 
         float x1 = x + w, y1 = y + h;
 
@@ -2893,7 +2984,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
         const TextureHandle& tex = it->second;
         UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
         uint32_t c = color.Pack();
-        uint32_t params = PACK_PARAMS(4);  // Luminance mask primitive type
+        uint32_t params = PACK_PARAMS(4);
 
         float x1 = x + w, y1 = y + h;
 
@@ -2903,6 +2994,40 @@ float4 main(PS_INPUT input) : SV_TARGET {
         v[3] = { x,  y,  tex.u0, tex.v0, c, 0, params };
         v[4] = { x1, y1, tex.u1, tex.v1, c, 0, params };
         v[5] = { x,  y1, tex.u0, tex.v1, c, 0, params };
+
+        frame.writeOffset += 6;
+    }
+
+    inline void Context::DrawMaskAlphaOutline(uint32_t textureId, float x, float y, float w, float h,
+                                              Color maskColor, Color outlineColor, float thickness) {
+        auto it = m_textures.find(textureId);
+        if (it == m_textures.end() || !it->second.valid) return;
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        if (frame.writeOffset + 6 > MAX_VERTICES) return;
+
+        const TextureHandle& tex = it->second;
+        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+        uint32_t mc = maskColor.Pack();
+        uint32_t oc = outlineColor.Pack();
+
+        // Encode thickness in bits 12-14 (0-7 maps to 0.5-4.0 pixels)
+        // Clamp thickness to 0.5-4.0 range, then convert to 0-7
+        float clampedThickness = thickness < 0.5f ? 0.5f : (thickness > 4.0f ? 4.0f : thickness);
+        uint32_t thicknessBits = (uint32_t)((clampedThickness - 0.5f) * 2.0f + 0.5f);
+        if (thicknessBits > 7) thicknessBits = 7;
+
+        // Primitive type 5 = mask with outline, bits 12-14 = thickness
+        uint32_t params = PACK_PARAMS(5) | (thicknessBits << 12);
+
+        float x1 = x + w, y1 = y + h;
+
+        v[0] = { x,  y,  tex.u0, tex.v0, mc, oc, params };
+        v[1] = { x1, y,  tex.u1, tex.v0, mc, oc, params };
+        v[2] = { x1, y1, tex.u1, tex.v1, mc, oc, params };
+        v[3] = { x,  y,  tex.u0, tex.v0, mc, oc, params };
+        v[4] = { x1, y1, tex.u1, tex.v1, mc, oc, params };
+        v[5] = { x,  y1, tex.u0, tex.v1, mc, oc, params };
 
         frame.writeOffset += 6;
     }
@@ -3140,4 +3265,4 @@ float4 main(PS_INPUT input) : SV_TARGET {
 } // namespace MinimalD3D11
 
 
-inline MinimalD3D11::Context* g_draw = nullptr;
+inline MinimalD3D11::Context *g_draw;
