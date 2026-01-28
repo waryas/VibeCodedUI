@@ -162,7 +162,7 @@ namespace D3D11GUI {
         float borderRadius;
         float borderWidth;
         float lineNumberWidth;
-        int fontSize;
+        float fontSize;
         float charWidth;   // Pre-measured for cursor positioning
         float lineHeight;  // Pre-calculated
 
@@ -172,11 +172,11 @@ namespace D3D11GUI {
         float widgetPadding;     // Internal padding
         float checkboxSize;      // Size of checkbox box
         float sliderThumbSize;   // Slider thumb diameter
-        int widgetFontSize;      // Font size for widget labels
-        int keyBindFontSize;     // Font size for keybind box text
-        int progressBarFontSize; // Font size for progress bar text
-        int titleFontSize;       // Font size for window title
-        int buttonFontSize;      // Font size for button text
+        float widgetFontSize;    // Font size for widget labels
+        float keyBindFontSize;   // Font size for keybind box text
+        float progressBarFontSize; // Font size for progress bar text
+        float titleFontSize;     // Font size for window title
+        float buttonFontSize;    // Font size for button text
 
         // Tab metrics
         float tabHeight;         // Height of tab buttons
@@ -196,8 +196,8 @@ namespace D3D11GUI {
         // DPI scaling - multiplier for all font sizes (1.0 = 100%, 1.5 = 150%, etc.)
         float dpiScale = 1.0f;
 
-        // Helper to get scaled font size
-        int ScaledFontSize(int baseSize) const { return (int)(baseSize * dpiScale + 0.5f); }
+        // Helper to get scaled font size (supports fractional sizes with 0.25px quantization)
+        float ScaledFontSize(float baseSize) const { return baseSize * dpiScale; }
     };
 
     // Dark Modern skin (VSCode-inspired)
@@ -331,7 +331,7 @@ namespace D3D11GUI {
         s.borderRadius = 6.0f;
         s.borderWidth = 1.0f;
         s.lineNumberWidth = 60.0f;
-        s.fontSize = 18;           // Base font size for text editor
+        s.fontSize = 18.0f;        // Base font size for text editor
         s.charWidth = 10.8f;       // Adjusted for larger font
         s.lineHeight = 26.0f;      // Increased for readability
 
@@ -341,11 +341,11 @@ namespace D3D11GUI {
         s.widgetPadding = 14.0f;
         s.checkboxSize = 24.0f;    // Larger checkboxes for 4K
         s.sliderThumbSize = 22.0f; // Larger slider thumbs for 4K
-        s.widgetFontSize = 16;     // Widget label font size (was 14)
-        s.keyBindFontSize = 16;    // KeyBind box text (was 14)
-        s.progressBarFontSize = 16; // Progress bar text (was 14)
-        s.titleFontSize = 15;      // Window title font size (was 13)
-        s.buttonFontSize = 16;     // Button text font size (was 14)
+        s.widgetFontSize = 16.0f;  // Widget label font size (was 14)
+        s.keyBindFontSize = 16.0f; // KeyBind box text (was 14)
+        s.progressBarFontSize = 16.0f; // Progress bar text (was 14)
+        s.titleFontSize = 15.0f;   // Window title font size (was 13)
+        s.buttonFontSize = 16.0f;  // Button text font size (was 14)
 
         // Tab metrics
         s.tabHeight = 34.0f;       // Taller tabs for 4K
@@ -492,7 +492,7 @@ namespace D3D11GUI {
         s.borderRadius = 6.0f;
         s.borderWidth = 1.0f;
         s.lineNumberWidth = 60.0f;
-        s.fontSize = 18;           // Base font size for text editor
+        s.fontSize = 18.0f;        // Base font size for text editor
         s.charWidth = 10.8f;       // Adjusted for larger font
         s.lineHeight = 26.0f;      // Increased for readability
 
@@ -502,11 +502,11 @@ namespace D3D11GUI {
         s.widgetPadding = 14.0f;
         s.checkboxSize = 24.0f;    // Larger checkboxes for 4K
         s.sliderThumbSize = 22.0f; // Larger slider thumbs for 4K
-        s.widgetFontSize = 16;     // Widget label font size (was 14)
-        s.keyBindFontSize = 16;    // KeyBind box text (was 14)
-        s.progressBarFontSize = 16; // Progress bar text (was 14)
-        s.titleFontSize = 15;      // Window title font size (was 13)
-        s.buttonFontSize = 16;     // Button text font size (was 14)
+        s.widgetFontSize = 16.0f;  // Widget label font size (was 14)
+        s.keyBindFontSize = 16.0f; // KeyBind box text (was 14)
+        s.progressBarFontSize = 16.0f; // Progress bar text (was 14)
+        s.titleFontSize = 15.0f;   // Window title font size (was 13)
+        s.buttonFontSize = 16.0f;  // Button text font size (was 14)
 
         // Tab metrics
         s.tabHeight = 34.0f;       // Taller tabs for 4K
@@ -1372,7 +1372,7 @@ namespace D3D11GUI {
         s.borderRadius = 6.0f;
         s.borderWidth = 1.0f;
         s.lineNumberWidth = 60.0f;
-        s.fontSize = 16;
+        s.fontSize = 16.0f;
         s.charWidth = 9.6f;
         s.lineHeight = 24.0f;
         s.widgetHeight = 28.0f;
@@ -1380,11 +1380,11 @@ namespace D3D11GUI {
         s.widgetPadding = 12.0f;
         s.checkboxSize = 20.0f;
         s.sliderThumbSize = 18.0f;
-        s.widgetFontSize = 14;
-        s.keyBindFontSize = 14;
-        s.progressBarFontSize = 14;
-        s.titleFontSize = 13;
-        s.buttonFontSize = 14;
+        s.widgetFontSize = 14.0f;
+        s.keyBindFontSize = 14.0f;
+        s.progressBarFontSize = 14.0f;
+        s.titleFontSize = 13.0f;
+        s.buttonFontSize = 14.0f;
         s.tabHeight = 28.0f;
         s.tabPadding = 12.0f;
         s.tabSpacing = 2.0f;
@@ -1545,7 +1545,7 @@ namespace D3D11GUI {
         s.borderRadius = 6.0f;
         s.borderWidth = 1.0f;
         s.lineNumberWidth = 60.0f;
-        s.fontSize = 16;
+        s.fontSize = 16.0f;
         s.charWidth = 9.6f;
         s.lineHeight = 24.0f;
         s.widgetHeight = 28.0f;
@@ -1553,11 +1553,11 @@ namespace D3D11GUI {
         s.widgetPadding = 12.0f;
         s.checkboxSize = 20.0f;
         s.sliderThumbSize = 18.0f;
-        s.widgetFontSize = 14;
-        s.keyBindFontSize = 14;
-        s.progressBarFontSize = 14;
-        s.titleFontSize = 13;
-        s.buttonFontSize = 14;
+        s.widgetFontSize = 14.0f;
+        s.keyBindFontSize = 14.0f;
+        s.progressBarFontSize = 14.0f;
+        s.titleFontSize = 13.0f;
+        s.buttonFontSize = 14.0f;
         s.tabHeight = 28.0f;
         s.tabPadding = 12.0f;
         s.tabSpacing = 2.0f;
@@ -2415,7 +2415,7 @@ namespace D3D11GUI {
         static int ByteOffsetToColumn(const std::string& str, int byteOffset);
         static int ColumnToByteOffset(const std::string& str, int column);
         static int CountCodepoints(const std::string& str);
-        int PixelXToColumn(const std::string& str, float pixelX, const char* fontName, int fontSize);
+        int PixelXToColumn(const std::string& str, float pixelX, const char* fontName, float fontSize);
 
         // Widget visibility helper (for clipping)
         bool IsWidgetVisible(float y, float height);
@@ -2846,7 +2846,7 @@ namespace D3D11GUI {
             auto tbbg = s.titleBarBg, tbbgGrad = s.titleBarBgGradient;
             auto ttShadow = s.titleTextShadow, tt = s.titleText;
             std::string titleStr = title;
-            int titleFontSz = s.ScaledFontSize(s.titleFontSize);
+            float titleFontSz = s.ScaledFontSize(s.titleFontSize);
 
             QueueDraw([=]() {
                 m_draw->DrawRectGradient(wx, wy, ww, wh, wbg, wbgGrad);
@@ -3458,7 +3458,7 @@ namespace D3D11GUI {
     }
 
     // Find column (codepoint index) from pixel X position using actual glyph widths
-    inline int Context::PixelXToColumn(const std::string& str, float pixelX, const char* fontName, int fontSize) {
+    inline int Context::PixelXToColumn(const std::string& str, float pixelX, const char* fontName, float fontSize) {
         if (pixelX <= 0 || str.empty()) return 0;
         (void)fontName; (void)fontSize;  // Unused - using monospace charWidth
 
@@ -3954,7 +3954,8 @@ namespace D3D11GUI {
             auto borderCol = s.windowBorder;
             float lineH = s.lineHeight;
             float charW = s.charWidth;
-            int fontSz = s.ScaledFontSize(s.fontSize);
+            float fontSz = s.ScaledFontSize(s.fontSize);
+            float editorTextH = m_draw->MeasureTextHeight(s.fontName, fontSz);
             float lineNumW = s.lineNumberWidth;
             float sbW = s.scrollbarWidth;
             std::string fontNm = s.fontName;
@@ -4045,9 +4046,21 @@ namespace D3D11GUI {
                 };
 
                 // Helper to measure text width up to a codepoint index
-                // Uses monospace charWidth for O(1) calculation instead of per-character MeasureText
+                // Optimized: scans only up to column, switches to accurate measurement on first multi-byte char
                 auto measureToColumn = [&](const std::string& str, int col) -> float {
-                    (void)str;  // Unused - monospace uses fixed width
+                    if (col <= 0 || str.empty()) return 0.0f;
+                    // Scan up to col bytes (ASCII chars) - if we hit multi-byte, switch to accurate mode
+                    const char* p = str.c_str();
+                    int cpIdx = 0;
+                    while (*p && cpIdx < col) {
+                        if ((unsigned char)*p >= 0x80) {
+                            // Multi-byte char found - use accurate measurement for the whole thing
+                            return m_draw->MeasureTextToColumn(str.c_str(), fontNm.c_str(), fontSz, col);
+                        }
+                        p++;
+                        cpIdx++;
+                    }
+                    // All ASCII up to col - use fast O(1) calculation
                     return (float)col * charW;
                 };
 
@@ -4102,7 +4115,7 @@ namespace D3D11GUI {
                     float lineY = eY + line * lineH - bufScrollY;
                     // Skip only if completely outside (GPU clips partial visibility)
                     if (lineY + lineH < eY || lineY > editorBottomY) continue;
-                    float textY = lineY + (lineH - fontSz) * 0.5f;
+                    float textY = lineY + (lineH - editorTextH) * 0.5f;
 
                     char lineNum[16];
                     _snprintf_s(lineNum, sizeof(lineNum), "%4d", line + 1);
@@ -4158,9 +4171,12 @@ namespace D3D11GUI {
                             }
 
                             if (charX < textRightEdge) {
-                                m_draw->DrawText(segment.c_str(), charX, textY, fontNm.c_str(), fontSz, color);
+                                // Use combined draw+measure for efficiency (single glyph iteration)
+                                charX += m_draw->DrawTextReturnWidth(segment.c_str(), charX, textY, fontNm.c_str(), fontSz, color);
+                            } else {
+                                // Off-screen - just measure without drawing
+                                charX += m_draw->MeasureText(segment.c_str(), fontNm.c_str(), fontSz);
                             }
-                            charX += m_draw->MeasureText(segment.c_str(), fontNm.c_str(), fontSz);
                         }
                     }
                 }
@@ -4235,7 +4251,7 @@ namespace D3D11GUI {
         bool visible = IsWidgetVisible(y, btnHeight);
 
         // Only measure text and compute precise width if visible
-        int btnFontSize = s.ScaledFontSize(s.buttonFontSize);
+        float btnFontSize = s.ScaledFontSize(s.buttonFontSize);
         float textWidth = 0;
         float btnWidth = width;
         if (visible) {
@@ -4262,9 +4278,10 @@ namespace D3D11GUI {
             MinimalD3D11::Color textCol = s.buttonText;
             float bx = x, by = y, bw = btnWidth, bh = btnHeight;
             float tx = x + (btnWidth - textWidth) * 0.5f;
-            float ty = y + (btnHeight - btnFontSize) * 0.5f;
+            float textH = m_draw->MeasureTextHeight("Segoe UI", btnFontSize);
+            float ty = y + (btnHeight - textH) * 0.5f;
             std::string lbl = label;
-            int fontSz = btnFontSize;
+            float fontSz = btnFontSize;
 
             QueueDraw([=]() {
                 m_draw->DrawRoundedRect(bx, by, bw, bh, 4.0f, bgColor);
@@ -4337,8 +4354,9 @@ namespace D3D11GUI {
             MinimalD3D11::Color textCol = s.checkboxText;
             float bx = x, by = boxY, bs = boxSize;
             float tx = x + boxSize + s.widgetSpacing;
-            int widgetFontSz = s.ScaledFontSize(s.widgetFontSize);
-            float ty = y + (totalHeight - widgetFontSz) * 0.5f;
+            float widgetFontSz = s.ScaledFontSize(s.widgetFontSize);
+            float textH = m_draw->MeasureTextHeight("Segoe UI", widgetFontSz);
+            float ty = y + (totalHeight - textH) * 0.5f;
             std::string lbl = label;
             bool checked = *value;
 
@@ -4350,8 +4368,12 @@ namespace D3D11GUI {
                     float cx = bx + bs * 0.5f;
                     float cy = by + bs * 0.5f;
                     float checkScale = bs * 0.3f;
-                    m_draw->DrawLine(cx - checkScale, cy, cx - checkScale * 0.3f, cy + checkScale * 0.7f, 2.0f, checkCol);
-                    m_draw->DrawLine(cx - checkScale * 0.3f, cy + checkScale * 0.7f, cx + checkScale, cy - checkScale * 0.5f, 2.0f, checkCol);
+                    float jointX = cx - checkScale * 0.3f;
+                    float jointY = cy + checkScale * 0.7f;
+                    m_draw->DrawLine(cx - checkScale, cy, jointX, jointY, 2.0f, checkCol);
+                    m_draw->DrawLine(jointX, jointY, cx + checkScale, cy - checkScale * 0.5f, 2.0f, checkCol);
+                    // Joint circle to fill gap between the two lines
+                    m_draw->DrawCircle(jointX, jointY, 1.0f, checkCol, 8);
                 }
 
                 m_draw->DrawText(lbl.c_str(), tx, ty, "Segoe UI", widgetFontSz, textCol);
@@ -4423,8 +4445,9 @@ namespace D3D11GUI {
             std::string lbl = label;
             bool isOn = *value;
             float textX = x;
-            int widgetFontSz = s.ScaledFontSize(s.widgetFontSize);
-            float textY = y + (totalHeight - widgetFontSz) * 0.5f;
+            float widgetFontSz = s.ScaledFontSize(s.widgetFontSize);
+            float textH = m_draw->MeasureTextHeight("Segoe UI", widgetFontSz);
+            float textY = y + (totalHeight - textH) * 0.5f;
 
             QueueDraw([=]() {
                 // Draw label on the left
@@ -4534,8 +4557,9 @@ namespace D3D11GUI {
             float txPos = thumbX + s.sliderThumbSize * 0.5f;
             float tyPos = y + sliderHeight * 0.5f;
             float thumbRad = s.sliderThumbSize * 0.5f;
-            int widgetFontSz = s.ScaledFontSize(s.widgetFontSize);
-            float lx = x, textYPos = y + (sliderHeight - widgetFontSz) * 0.5f;
+            float widgetFontSz = s.ScaledFontSize(s.widgetFontSize);
+            float sliderTextH = m_draw->MeasureTextHeight("Segoe UI", widgetFontSz);
+            float lx = x, textYPos = y + (sliderHeight - sliderTextH) * 0.5f;
             float valX = sliderX + sliderWidth + s.widgetSpacing;
             std::string lbl = label;
             char valueBuf[32];
@@ -4605,7 +4629,7 @@ namespace D3D11GUI {
             MinimalD3D11::Color textCol = s.textPrimary;
             float bx = x, by = y, bw = barWidth, bh = barHeight;
             float fw = fraction * (barWidth - 4);
-            int fontSz = s.ScaledFontSize(s.progressBarFontSize);
+            float fontSz = s.ScaledFontSize(s.progressBarFontSize);
             std::string fontNm = s.widgetFontName;
 
             // Prepare text
@@ -4619,7 +4643,8 @@ namespace D3D11GUI {
             }
             float textWidth = m_draw->MeasureText(displayText.c_str(), fontNm.c_str(), fontSz);
             float tx = x + (barWidth - textWidth) * 0.5f;
-            float ty = y + (barHeight - fontSz) * 0.5f;
+            float progressTextH = m_draw->MeasureTextHeight(fontNm.c_str(), fontSz);
+            float ty = y + (barHeight - progressTextH) * 0.5f;
 
             QueueDraw([=]() {
                 m_draw->DrawRoundedRect(bx, by, bw, bh, 4.0f, bgCol);
@@ -4658,7 +4683,7 @@ namespace D3D11GUI {
         float x = ws.sameLine ? ws.sameLineX : ws.layoutX;
         float y = ws.layoutY;  // SameLine() already reverts layoutY
 
-        int fontSz = s.ScaledFontSize(s.widgetFontSize);
+        float fontSz = s.ScaledFontSize(s.widgetFontSize);
         float textHeight = (float)fontSz + 2.0f;
 
         // Check visibility BEFORE measuring text (optimization)
@@ -4794,8 +4819,9 @@ namespace D3D11GUI {
             bool exp = *isExpanded;
             std::string titleStr = title;
             float textX = x + s.widgetPadding * 2 + triSize;
-            int widgetFontSz = s.ScaledFontSize(s.widgetFontSize);
-            float textY = y + (headerHeight - widgetFontSz) * 0.5f;
+            float widgetFontSz = s.ScaledFontSize(s.widgetFontSize);
+            float panelTextH = m_draw->MeasureTextHeight("Segoe UI", widgetFontSz);
+            float textY = y + (headerHeight - panelTextH) * 0.5f;
 
             QueueDraw([=]() {
                 m_draw->DrawRoundedRect(px, py, pw, ph, 4.0f, headerBg);
@@ -4924,8 +4950,9 @@ namespace D3D11GUI {
             MinimalD3D11::Color arrowCol = s.textSecondary;
 
             float cx = comboX, cy = y, cw = comboWidth, ch = comboHeight;
-            int widgetFontSz = s.ScaledFontSize(s.widgetFontSize);
-            float lx = x, ty = y + (comboHeight - widgetFontSz) * 0.5f;
+            float widgetFontSz = s.ScaledFontSize(s.widgetFontSize);
+            float comboTextH = m_draw->MeasureTextHeight("Segoe UI", widgetFontSz);
+            float lx = x, ty = y + (comboHeight - comboTextH) * 0.5f;
             std::string lbl = label;
             std::string selectedText = (*selectedIndex >= 0 && *selectedIndex < itemCount) ? items[*selectedIndex] : "";
 
@@ -4963,7 +4990,7 @@ namespace D3D11GUI {
             MinimalD3D11::Color selCol = s.comboItemSelected;
             int selIdx = *selectedIndex;
             float mouseX = mx, mouseY = my;
-            int dropFontSz = s.ScaledFontSize(s.widgetFontSize);
+            float dropFontSz = s.ScaledFontSize(s.widgetFontSize);
 
             // Capture dropdown items
             std::vector<std::string> itemsCopy;
@@ -5102,9 +5129,10 @@ namespace D3D11GUI {
             MinimalD3D11::Color previewCol(pr, pg, pb, pa);
 
             float px = pickerX, py = y, ps = previewSize;
-            int widgetFontSz = s.ScaledFontSize(s.widgetFontSize);
-            int smallFontSz = s.ScaledFontSize(14);  // For RGB labels
-            float lx = x, ty = y + (previewSize - widgetFontSz) * 0.5f;
+            float widgetFontSz = s.ScaledFontSize(s.widgetFontSize);
+            float smallFontSz = s.ScaledFontSize(14);  // For RGB labels
+            float colorTextH = m_draw->MeasureTextHeight("Segoe UI", widgetFontSz);
+            float lx = x, ty = y + (previewSize - colorTextH) * 0.5f;
             std::string lbl = label;
             bool openCopy = isOpen;
             float rCopy = *r, gCopy = *g, bCopy = *b;
@@ -5284,13 +5312,14 @@ namespace D3D11GUI {
             MinimalD3D11::Color textCol = isListening ? MinimalD3D11::Color(255, 255, 255, 255) : s.textPrimary;
 
             float bx = bindX, by = y, bw = bindWidth, bh = bindHeight;
-            int fontSz = s.ScaledFontSize(s.keyBindFontSize);
+            float fontSz = s.ScaledFontSize(s.keyBindFontSize);
             std::string fontNm = s.widgetFontName;
-            float lx = x, ty = y + (bindHeight - fontSz) * 0.5f;
+            float keyBindTextH = m_draw->MeasureTextHeight(fontNm.c_str(), fontSz);
+            float lx = x, ty = y + (bindHeight - keyBindTextH) * 0.5f;
             std::string lbl = label;
             bool listening = isListening;
             int kc = *keyCode;
-            int labelFontSz = s.ScaledFontSize(s.widgetFontSize);
+            float labelFontSz = s.ScaledFontSize(s.widgetFontSize);
 
             QueueDraw([=]() {
                 // Draw label
@@ -5465,7 +5494,8 @@ namespace D3D11GUI {
             float bx = browseX, by = y, bw = browseWidth, bh = widgetHeight;
             std::string lbl = label;
             std::string fontNm = s.widgetFontName;
-            int fontSz = s.ScaledFontSize(s.widgetFontSize);
+            float fontSz = s.ScaledFontSize(s.widgetFontSize);
+            float fileTextH = m_draw->MeasureTextHeight(fontNm.c_str(), fontSz);
             bool busy = dialogBusy;
 
             // Get filename only for display
@@ -5481,7 +5511,7 @@ namespace D3D11GUI {
 
             QueueDraw([=]() {
                 // Label
-                float textY = ly + (ph - fontSz) * 0.5f;
+                float textY = ly + (ph - fileTextH) * 0.5f;
                 m_draw->DrawText(lbl.c_str(), lx, textY, fontNm.c_str(), fontSz, textCol);
 
                 // Path display box
@@ -5713,11 +5743,12 @@ namespace D3D11GUI {
             std::string selName = selectedName;
             DWORD selPid = *selectedPid;
             std::string fontNm = s.widgetFontName;
-            int fontSz = s.ScaledFontSize(s.widgetFontSize);
+            float fontSz = s.ScaledFontSize(s.widgetFontSize);
+            float procTextH = m_draw->MeasureTextHeight(fontNm.c_str(), fontSz);
 
             QueueDraw([=]() {
                 // Label
-                float textY = cy + (ch - fontSz) * 0.5f;
+                float textY = cy + (ch - procTextH) * 0.5f;
                 m_draw->DrawText(lbl.c_str(), x, textY, fontNm.c_str(), fontSz, textCol);
 
                 // Combo box
@@ -5760,7 +5791,8 @@ namespace D3D11GUI {
 
             float dx = comboX, dy = dropdownY, dw = comboWidth, dh = dropdownHeight;
             std::string fontNm = s.widgetFontName;
-            int fontSz = s.ScaledFontSize(s.widgetFontSize);
+            float fontSz = s.ScaledFontSize(s.widgetFontSize);
+            float dropItemTextH = m_draw->MeasureTextHeight(fontNm.c_str(), fontSz);
             float ih = itemHeight;
             float mouseX = mx, mouseY = my;
             float scroll = scrollOffset;
@@ -5808,7 +5840,7 @@ namespace D3D11GUI {
                     if (itemY >= dy - ih * 0.5f && itemY + ih <= dy + dh + ih * 0.5f) {
                         char itemText[MAX_PATH + 32];
                         wsprintfA(itemText, "%s (%lu)", visibleProcs[i].name, visibleProcs[i].pid);
-                        m_draw->DrawText(itemText, dx + 8, itemY + (ih - fontSz) * 0.5f, fontNm.c_str(), fontSz, textCol);
+                        m_draw->DrawText(itemText, dx + 8, itemY + (ih - dropItemTextH) * 0.5f, fontNm.c_str(), fontSz, textCol);
                     }
                 }
 
@@ -5947,12 +5979,13 @@ namespace D3D11GUI {
             float ulH = s.tabUnderlineHeight;
             std::string lbl = label;
             std::string fontNm = s.widgetFontName;
-            int fontSz = s.ScaledFontSize(s.widgetFontSize);
+            float fontSz = s.ScaledFontSize(s.widgetFontSize);
+            float tabTextH = m_draw->MeasureTextHeight(fontNm.c_str(), fontSz);
             bool selected = isSelected;
 
             QueueDraw([=]() {
                 m_draw->DrawRect(tx, ty, tw, th, bgCol);
-                float textY = ty + (th - fontSz) * 0.5f;
+                float textY = ty + (th - tabTextH) * 0.5f;
                 float textX = tx + (tw - m_draw->MeasureText(lbl.c_str(), fontNm.c_str(), fontSz)) * 0.5f;
                 m_draw->DrawText(lbl.c_str(), textX, textY, fontNm.c_str(), fontSz, textCol);
                 if (selected) {
@@ -6194,12 +6227,13 @@ namespace D3D11GUI {
             float gx = x, gy = y, gw = w;
             std::string lbl = title;
             std::string fontNm = s.widgetFontName;
-            int fontSz = s.ScaledFontSize(s.widgetFontSize);
+            float fontSz = s.ScaledFontSize(s.widgetFontSize);
+            float groupTextH = m_draw->MeasureTextHeight(fontNm.c_str(), fontSz);
 
             QueueDraw([=]() {
                 m_draw->DrawRoundedRect(gx, gy, gw, titleH, 4.0f, titleBgCol);
                 m_draw->DrawRoundedRectOutline(gx, gy, gw, titleH, 4.0f, 1.0f, borderCol);
-                float textY = gy + (titleH - fontSz) * 0.5f;
+                float textY = gy + (titleH - groupTextH) * 0.5f;
                 m_draw->DrawText(lbl.c_str(), gx + s.groupPadding, textY, fontNm.c_str(), fontSz, textCol);
             });
         }

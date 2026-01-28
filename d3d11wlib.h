@@ -28,11 +28,12 @@
 #include <algorithm>
 #include <cmath>
 #include <wincodec.h>
-
+#include <dwrite.h>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "dwrite.lib")
 #undef DrawText
 
 // Dynamic D3DCompiler function pointer
@@ -144,17 +145,31 @@ namespace MinimalD3D11 {
         void DrawCircle(float x, float y, float radius, Color color, int segments = 32);
         void DrawCircleOutline(float x, float y, float radius, float thickness, Color color, int segments = 32);
 
-        // Text drawing - supports different fonts per character
-        void DrawTextA(const char* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);
-        void DrawTextW(const wchar_t* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);
-        void DrawText(const char* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);  // Alias for DrawTextA
+        // Text drawing - supports different fonts per character (fontSize can be fractional, e.g., 14.5f)
+        void DrawTextA(const char* text, float x, float y, const char* fontName, float fontSize, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);
+        void DrawTextW(const wchar_t* text, float x, float y, const char* fontName, float fontSize, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);
+        void DrawText(const char* text, float x, float y, const char* fontName, float fontSize, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);  // Alias for DrawTextA
 
         // Measure text width (useful for alignment calculations)
-        float MeasureText(const char* text, const char* fontName, int fontSize, float outlineThickness = 0.0f);
-        float MeasureTextHeight(const char* fontName, int fontSize, float outlineThickness = 0.0f);
+        float MeasureText(const char* text, const char* fontName, float fontSize, float outlineThickness = 0.0f);
+        float MeasureTextHeight(const char* fontName, float fontSize, float outlineThickness = 0.0f);
+
+        // Measure text width up to a specific codepoint column (for cursor positioning in editors)
+        // Handles variable-width characters (emojis) correctly - O(column) complexity
+        float MeasureTextToColumn(const char* text, const char* fontName, float fontSize, int column, float outlineThickness = 0.0f);
+
+        // Get codepoint count in UTF-8 string (fast O(n) scan, no glyph lookup)
+        static int GetCodepointCount(const char* text);
+
+        // Get advance width of a single codepoint (for editor cursor calculations)
+        float GetCodepointAdvance(const char* fontName, float fontSize, uint32_t codepoint, float outlineThickness = 0.0f);
 
         // Draw text with fixed character spacing (for monospace editors with mixed-width chars like emojis)
-        void DrawTextMonospace(const char* text, float x, float y, const char* fontName, int fontSize, float charWidth, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f);
+        void DrawTextMonospace(const char* text, float x, float y, const char* fontName, float fontSize, float charWidth, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f);
+
+        // Draw text and return width in single pass (avoids separate MeasureText call)
+        // Use this when you need both drawing and width measurement for better performance
+        float DrawTextReturnWidth(const char* text, float x, float y, const char* fontName, float fontSize, Color color, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f);
 
         // Extended API additions (1-9)
         void DrawRoundedRect(float x, float y, float w, float h, float radius, Color color);
@@ -170,7 +185,7 @@ namespace MinimalD3D11 {
         void DrawRectGradientH(float x, float y, float w, float h, Color leftColor, Color rightColor);
         void DrawRectShadow(float x, float y, float w, float h, float radius, float offsetX, float offsetY, Color color);
         void DrawLineDashed(float x0, float y0, float x1, float y1, float thickness, float dashLength, float gapLength, Color color);
-        void DrawTextMultiColor(const char* text, float x, float y, const char* fontName, int fontSize, const Color* colors, int colorCount, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);
+        void DrawTextMultiColor(const char* text, float x, float y, const char* fontName, float fontSize, const Color* colors, int colorCount, Color outlineColor = Color(0, 0, 0, 0), float outlineThickness = 0.0f, TextAlign align = TextAlign::Left);
 
         // ============================================================================
         // TEXTURE API - Register and draw textures from memory
@@ -306,9 +321,9 @@ namespace MinimalD3D11 {
         // Glyph key with outline thickness for pre-baked outlines
         struct GlyphKey {
             std::string fontName;
-            int fontSize;
+            int fontSize;           // Quantized to 0.25px increments (value * 4), e.g., 14.5 -> 58
             uint32_t charCode;
-            int outlineThickness;  // Quantized to 0.25px increments (value * 4)
+            int outlineThickness;   // Quantized to 0.25px increments (value * 4)
 
             bool operator==(const GlyphKey& o) const {
                 return fontName == o.fontName && fontSize == o.fontSize &&
@@ -331,19 +346,27 @@ namespace MinimalD3D11 {
             float width, height;
             float bearingX, bearingY;
             float advanceX;
+            float lineHeight;  // Font line height (ascent + descent)
         };
 
         // Fast glyph cache for common case (same font/size/outline)
-        // Uses integer key: charCode only, when font params match cached values
+        // Uses pointer comparison first (very fast), falls back to string comparison
         struct FastGlyphCache {
-            std::string cachedFontName;
+            const char* cachedFontPtr = nullptr;  // Fast pointer comparison first
+            std::string cachedFontName;           // Fallback for string comparison
             int cachedFontSize = 0;
             int cachedOutline = 0;
-            GlyphInfo* glyphTable[128] = {};  // ASCII fast path
+            GlyphInfo* glyphTable[128] = {};      // ASCII fast path
 
             void Invalidate() {
+                cachedFontPtr = nullptr;
                 cachedFontSize = 0;
                 memset(glyphTable, 0, sizeof(glyphTable));
+            }
+
+            // Fast font name match: pointer first, then string
+            __forceinline bool FontMatches(const char* fontName) const {
+                return cachedFontPtr == fontName || cachedFontName == fontName;
             }
         };
 
@@ -470,6 +493,9 @@ namespace MinimalD3D11 {
         // WIC factory for image decoding (cached for performance)
         IWICImagingFactory* m_wicFactory = nullptr;
 
+        // DirectWrite factory for high-quality text rendering
+        IDWriteFactory* m_dwriteFactory = nullptr;
+
         // Unified shaders (single VS/PS pair for everything)
         ID3D11VertexShader* m_unifiedVS = nullptr;
         ID3D11PixelShader* m_unifiedPS = nullptr;
@@ -542,8 +568,8 @@ namespace MinimalD3D11 {
         bool CreateTextureAtlas();  // Create texture atlas for user textures
         bool CreateRenderTarget();  // Create/recreate RTV from swap chain
         bool CreateScratchBuffers();  // Create glyph scratch buffers
-        GlyphInfo* GetOrCreateGlyph(const char* fontName, int fontSize, uint32_t charCode, float outlineThickness);
-        void RasterizeGlyph(const GlyphKey& key, int& outWidth, int& outHeight, uint8_t* outData, size_t outDataSize, ABC& outAbc, TEXTMETRICA& outTm);
+        GlyphInfo* GetOrCreateGlyph(const char* fontName, float fontSize, uint32_t charCode, float outlineThickness);
+        void RasterizeGlyph(const GlyphKey& key, int& outWidth, int& outHeight, uint8_t* outData, size_t outDataSize, ABC& outAbc, TEXTMETRICA& outTm, int& outBoundsLeft, int& outBoundsTop, float& outAdvanceWidth);
     };
 
     // ============================================================================
@@ -625,11 +651,10 @@ float4 main(PS_INPUT input) : SV_TARGET {
     // clipIndex 0 = no clipping, 1-15 = active clip rect
     if (clipIndex > 0) {
         float4 cr = clipRects[clipIndex];
-        // Discard if outside clip rect (x < left || x > right || y < top || y > bottom)
+        // Discard if outside clip rect (vectorized comparison)
         float2 minBound = cr.xy;
         float2 maxBound = cr.xy + cr.zw;
-        if (input.screenPos.x < minBound.x || input.screenPos.x > maxBound.x ||
-            input.screenPos.y < minBound.y || input.screenPos.y > maxBound.y) {
+        if (any(input.screenPos < minBound) || any(input.screenPos > maxBound)) {
             discard;
         }
     }
@@ -660,9 +685,8 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
         // Pixel distance to edge (dist=1.0 is edge)
         float pixelDist = (1.0 - dist) / max(gradLen, 0.001);
-        float alpha = saturate(pixelDist);
-        // Steepen alpha curve to minimize semi-transparent overlap region
-        alpha = alpha * alpha * (3.0 - 2.0 * alpha);  // smoothstep-style steepening
+        // Steepen alpha curve to minimize semi-transparent overlap region (smoothstep is often a single GPU instruction)
+        float alpha = smoothstep(0.0, 1.0, saturate(pixelDist));
         // Premultiplied output: RGB * finalAlpha
         float finalAlpha = input.color.a * alpha;
         return float4(input.color.rgb * finalAlpha, finalAlpha);
@@ -696,25 +720,26 @@ float4 main(PS_INPUT input) : SV_TARGET {
         uint thicknessBits = (input.packedParams >> 12) & 0x7;
         float thickness = 0.5 + thicknessBits * 0.5;
 
-        // Get UV change per screen pixel using derivatives
-        float2 pixelUV = float2(fwidth(input.uv.x), fwidth(input.uv.y));
+        // Get UV change per screen pixel using derivatives (vector fwidth is more efficient)
+        float2 offset = fwidth(input.uv) * thickness;
 
         // Sample center
         float centerAlpha = textureAtlas.Sample(atlasSampler, input.uv).a;
 
         // Sample 8 neighbors at thickness distance for edge detection
-        float2 offset = pixelUV * thickness;
+        // Pre-compute negative offset to avoid per-sample negation
+        float2 negOffset = -offset;
         float maxNeighbor = 0.0;
         // Cardinal directions
-        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(-offset.x, 0)).a);
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(negOffset.x, 0)).a);
         maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(offset.x, 0)).a);
-        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(0, -offset.y)).a);
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(0, negOffset.y)).a);
         maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(0, offset.y)).a);
         // Diagonal directions (same distance for uniform outline)
-        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(-offset.x, -offset.y)).a);
-        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(offset.x, -offset.y)).a);
-        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(-offset.x, offset.y)).a);
-        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(offset.x, offset.y)).a);
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + negOffset).a);
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(offset.x, negOffset.y)).a);
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + float2(negOffset.x, offset.y)).a);
+        maxNeighbor = max(maxNeighbor, textureAtlas.Sample(atlasSampler, input.uv + offset).a);
 
         // Edge detection: outline where center is transparent but neighbor is opaque
         float outlineStrength = saturate(maxNeighbor - centerAlpha);
@@ -736,18 +761,19 @@ float4 main(PS_INPUT input) : SV_TARGET {
     // fwidth(uv) tells us how much UV changes per pixel:
     //   - Small fonts: high fwidth (few pixels) -> need MORE sharpening
     //   - Large fonts: low fwidth (many pixels) -> need LESS sharpening (avoid jaggies)
-    float screenScale = length(float2(fwidth(input.uv.x), fwidth(input.uv.y)));
+    float screenScale = length(fwidth(input.uv));  // Vector fwidth is more efficient
+    float scaleFactor = saturate(screenScale * 10.0);  // Cache - used twice
 
     // Map screen scale to sigmoid steepness (k):
     //   screenScale ~0.01 (large text) -> k=10 (moderately sharp)
     //   screenScale ~0.1+ (small text) -> k=22 (very sharp, crisp edges)
-    float k = lerp(10.0, 22.0, saturate(screenScale * 10.0));
+    float k = lerp(10.0, 22.0, scaleFactor);
 
     float a = alphas.g;
     float sharpened = 1.0 / (1.0 + exp(-k * (a - 0.5)));
 
     // Adaptive blend: large text blends some original AA at edges, small text mostly sharpened
-    float blendAmount = lerp(0.3, 0.1, saturate(screenScale * 10.0));
+    float blendAmount = lerp(0.3, 0.1, scaleFactor);
     float edgeBlend = smoothstep(0.0, 0.15, a) * smoothstep(1.0, 0.85, a);
     float textAlpha = lerp(sharpened, a, edgeBlend * blendAmount);
 
@@ -877,6 +903,9 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
         // Release WIC factory
         if (m_wicFactory) { m_wicFactory->Release(); m_wicFactory = nullptr; }
+
+        // Release DirectWrite factory
+        if (m_dwriteFactory) { m_dwriteFactory->Release(); m_dwriteFactory = nullptr; }
 
         // Free scratch buffers
         for (int i = 0; i < 4; i++) { free(m_glyphScratch[i]); m_glyphScratch[i] = nullptr; }
@@ -1149,114 +1178,285 @@ float4 main(PS_INPUT input) : SV_TARGET {
         return true;
     }
 
-    inline void Context::RasterizeGlyph(const GlyphKey& key, int& outWidth, int& outHeight, uint8_t* outData, size_t outDataSize, ABC& outAbc, TEXTMETRICA& outTm) {
-        // Use GDI to rasterize glyph with optional outline (Windows only)
-        HDC hdc = CreateCompatibleDC(nullptr);
+    inline void Context::RasterizeGlyph(const GlyphKey& key, int& outWidth, int& outHeight, uint8_t* outData, size_t outDataSize, ABC& outAbc, TEXTMETRICA& outTm, int& outBoundsLeft, int& outBoundsTop, float& outAdvanceWidth) {
+        // Use DirectWrite for high-quality glyph rasterization with:
+        // - Y-axis anti-aliasing (smoother curves)
+        // - ClearType subpixel rendering (3x horizontal resolution)
+        // - Proper stem darkening for small text
+        // - Natural rendering mode for best quality
 
-        const int supersample = 4;  // 4x supersampling for quality
+        // Initialize outputs (for error paths)
+        outBoundsLeft = outBoundsTop = 0;
+        outAdvanceWidth = 0.0f;
 
-        // Convert quantized outline thickness (stored as value*4) back to actual pixels
+        // Lazy-init DirectWrite factory
+        if (!m_dwriteFactory) {
+            if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+                __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&m_dwriteFactory)))) {
+                outWidth = outHeight = 0;
+                return;
+            }
+        }
+
+        // Convert quantized values back to actual pixels
         float actualOutline = key.outlineThickness * 0.25f;
+        float actualFontSize = key.fontSize * 0.25f;
 
-        // Convert font name to wide string for UTF-8 support
+        // Convert font name to wide string
         wchar_t fontNameW[128];
         MultiByteToWideChar(CP_UTF8, 0, key.fontName.c_str(), -1, fontNameW, 128);
 
-        // Create font with grayscale AA + TrueType hinting for crisp text
-        // ANTIALIASED_QUALITY produces cleaner grayscale than CLEARTYPE_QUALITY
-        // (ClearType optimizes for RGB subpixels which don't help when converting to grayscale)
-        // OUT_TT_ONLY_PRECIS forces TrueType rendering with proper grid-fitting
-        HFONT hFont = CreateFontW(key.fontSize * supersample, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-            DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS, CLIP_DEFAULT_PRECIS,
-            ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE, fontNameW);
-        SelectObject(hdc, hFont);
-
-        // Get character dimensions and metrics
-        // Handle surrogate pairs for characters > 0xFFFF (emojis, etc.)
-        wchar_t chBuf[3] = { 0 };
-        int chLen = 1;
-        if (key.charCode > 0xFFFF) {
-            // Encode as UTF-16 surrogate pair
-            uint32_t cp = key.charCode - 0x10000;
-            chBuf[0] = (wchar_t)(0xD800 + (cp >> 10));      // High surrogate
-            chBuf[1] = (wchar_t)(0xDC00 + (cp & 0x3FF));    // Low surrogate
-            chLen = 2;
-        }
-        else {
-            chBuf[0] = (wchar_t)key.charCode;
-        }
-
-        GetCharABCWidthsW(hdc, chBuf[0], chBuf[0], &outAbc);
-        GetTextMetricsA(hdc, &outTm);
-
-        SIZE size;
-        GetTextExtentPoint32W(hdc, chBuf, chLen, &size);
-
-        // Calculate render size with outline padding + small safety margin for edge clipping
-        int outlinePadding = (int)(actualOutline * supersample + 0.5f);
-        int safetyMargin = supersample;  // 1px at final resolution
-
-        int renderWidth = size.cx + outlinePadding * 2 + safetyMargin;
-        int renderHeight = size.cy + outlinePadding * 2 + safetyMargin;
-
-        // Create bitmap
-        BITMAPINFO bmi = {};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = renderWidth;
-        bmi.bmiHeader.biHeight = -renderHeight;  // Top-down
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-
-        uint8_t* bits = nullptr;
-        HBITMAP hbm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, (void**)&bits, nullptr, 0);
-        SelectObject(hdc, hbm);
-
-        SetBkColor(hdc, RGB(0, 0, 0));
-        SetTextColor(hdc, RGB(255, 255, 255));
-        SetTextAlign(hdc, TA_LEFT | TA_TOP);
-
-        // Render glyph with outline padding
-        int renderX = outlinePadding;
-        int renderY = outlinePadding;
-        TextOutW(hdc, renderX, renderY, chBuf, chLen);
-
-        // Use pre-allocated scratch buffers instead of heap allocation
-        // m_glyphScratch[0] = textData, [1] = outlineData, [2] = tempData
-        size_t renderPixels = (size_t)renderWidth * renderHeight;
-        if (renderPixels > GLYPH_SCRATCH_SIZE) {
-            // Glyph too large for scratch buffer - cleanup and return empty
-            DeleteObject(hFont);
-            DeleteObject(hbm);
-            DeleteDC(hdc);
+        // Create text format for the font
+        IDWriteTextFormat* textFormat = nullptr;
+        if (FAILED(m_dwriteFactory->CreateTextFormat(
+            fontNameW,
+            nullptr,  // Font collection (nullptr = system fonts)
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            (float)key.fontSize,
+            L"",  // Locale
+            &textFormat))) {
             outWidth = outHeight = 0;
             return;
         }
 
-        uint8_t* textData = m_glyphScratch[0];
-        uint8_t* outlineData = m_glyphScratch[1];
-        uint8_t* tempData = m_glyphScratch[2];
+        // Get font face for glyph metrics
+        IDWriteFontCollection* fontCollection = nullptr;
+        m_dwriteFactory->GetSystemFontCollection(&fontCollection);
 
-        // Extract grayscale data for text using luminance (avoids ClearType color fringing)
-        // ClearType renders RGB subpixels differently; luminance gives neutral grayscale
-        for (int i = 0; i < (int)renderPixels; i++) {
-            // BGRA format: bits[0]=B, bits[1]=G, bits[2]=R
-            // Luminance weights: 0.299*R + 0.587*G + 0.114*B (BT.601)
-            // Using integer math: (77*R + 150*G + 29*B) >> 8
-            uint8_t b = bits[i * 4 + 0];
-            uint8_t g = bits[i * 4 + 1];
-            uint8_t r = bits[i * 4 + 2];
-            textData[i] = (uint8_t)((77 * r + 150 * g + 29 * b) >> 8);
+        UINT32 fontIndex;
+        BOOL exists;
+        fontCollection->FindFamilyName(fontNameW, &fontIndex, &exists);
+        if (!exists) fontIndex = 0;  // Fallback to first font
+
+        IDWriteFontFamily* fontFamily = nullptr;
+        fontCollection->GetFontFamily(fontIndex, &fontFamily);
+
+        IDWriteFont* font = nullptr;
+        fontFamily->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, &font);
+
+        IDWriteFontFace* fontFace = nullptr;
+        font->CreateFontFace(&fontFace);
+
+        // Get glyph index for the character
+        UINT32 codePoint = key.charCode;
+        UINT16 glyphIndex = 0;
+        fontFace->GetGlyphIndicesW(&codePoint, 1, &glyphIndex);
+
+        // Get font metrics for ABC widths and text metrics
+        DWRITE_FONT_METRICS fontMetrics;
+        fontFace->GetMetrics(&fontMetrics);
+
+        // Use GDI-compatible metrics for proper spacing (accounts for hinting at target size)
+        DWRITE_GLYPH_METRICS glyphMetrics;
+        BOOL useGdiNatural = TRUE;  // Use GDI natural mode for best compatibility
+        fontFace->GetGdiCompatibleGlyphMetrics(
+            actualFontSize,       // emSize
+            1.0f,                 // pixelsPerDip
+            nullptr,              // transform
+            useGdiNatural,        // useGdiNatural
+            &glyphIndex, 1, &glyphMetrics, FALSE);
+
+        // Convert design units to pixels
+        float designToPixels = actualFontSize / (float)fontMetrics.designUnitsPerEm;
+
+        // Calculate advance width in pixels (preserve float precision)
+        float advanceWidthPixels = glyphMetrics.advanceWidth * designToPixels;
+
+        // Calculate blackbox width (actual glyph pixels)
+        // In DirectWrite: advanceWidth = leftSideBearing + blackBoxWidth + rightSideBearing
+        int blackBoxWidth = (int)((glyphMetrics.advanceWidth - glyphMetrics.leftSideBearing - glyphMetrics.rightSideBearing) * designToPixels + 0.5f);
+        if (blackBoxWidth < 0) blackBoxWidth = 0;
+
+        // Fill ABC structure (for compatibility with existing code)
+        // GDI ABC: total advance = abcA + abcB + abcC
+        outAbc.abcA = (int)(glyphMetrics.leftSideBearing * designToPixels);  // Can be negative (italics)
+        outAbc.abcB = (UINT)blackBoxWidth;  // Width of actual glyph pixels
+        outAbc.abcC = (int)(glyphMetrics.rightSideBearing * designToPixels);  // Can be negative (italics)
+
+        // Fill TEXTMETRIC structure
+        outTm.tmHeight = (LONG)((fontMetrics.ascent + fontMetrics.descent) * designToPixels + 0.5f);
+        outTm.tmAscent = (LONG)(fontMetrics.ascent * designToPixels + 0.5f);
+        outTm.tmDescent = (LONG)(fontMetrics.descent * designToPixels + 0.5f);
+        outTm.tmExternalLeading = (LONG)(fontMetrics.lineGap * designToPixels + 0.5f);
+        outTm.tmAveCharWidth = (LONG)(advanceWidthPixels + 0.5f);
+
+        // Output advance width with full float precision for proper spacing
+        outAdvanceWidth = advanceWidthPixels;
+
+        // Create glyph run for analysis
+        DWRITE_GLYPH_RUN glyphRun = {};
+        glyphRun.fontFace = fontFace;
+        glyphRun.fontEmSize = actualFontSize;
+        glyphRun.glyphCount = 1;
+        glyphRun.glyphIndices = &glyphIndex;
+
+        // Create custom rendering params for enhanced quality
+        // Custom rendering params for high-quality text:
+        // - Gamma: 1.8 (slightly darker for better contrast)
+        // - Enhanced contrast: 0.5 (more visible anti-aliasing)
+        // - ClearType level: 1.0 (full subpixel rendering)
+        // - Rendering mode: Natural Symmetric (y-axis AA)
+        IDWriteRenderingParams* renderingParams = nullptr;
+        m_dwriteFactory->CreateCustomRenderingParams(
+            1.8f,   // gamma (darker = bolder text)
+            0.5f,   // enhancedContrast
+            1.0f,   // clearTypeLevel (1.0 = full ClearType)
+            DWRITE_PIXEL_GEOMETRY_RGB,
+            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,  // Y-axis AA
+            &renderingParams);
+
+        // Create glyph run analysis for ClearType (3x1 subpixel)
+        IDWriteGlyphRunAnalysis* glyphAnalysis = nullptr;
+        HRESULT hr = m_dwriteFactory->CreateGlyphRunAnalysis(
+            &glyphRun,
+            1.0f,  // pixelsPerDip
+            nullptr,  // transform
+            DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+            DWRITE_MEASURING_MODE_NATURAL,
+            0.0f, 0.0f,  // baselineOrigin
+            &glyphAnalysis);
+
+        if (FAILED(hr)) {
+            if (renderingParams) renderingParams->Release();
+            fontFace->Release();
+            font->Release();
+            fontFamily->Release();
+            fontCollection->Release();
+            textFormat->Release();
+            outWidth = outHeight = 0;
+            return;
         }
 
-        // Generate outline channel if needed using separable dilation (O(w*h*r) instead of O(w*h*r²))
-        // Two-pass approach: horizontal max, then vertical max
+        // Get texture bounds for ClearType (RGB subpixel)
+        RECT textureBounds;
+        glyphAnalysis->GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1, &textureBounds);
+
+        int glyphWidth = textureBounds.right - textureBounds.left;
+        int glyphHeight = textureBounds.bottom - textureBounds.top;
+
+        // Store texture bounds offset (relative to glyph origin at baseline)
+        outBoundsLeft = textureBounds.left;
+        outBoundsTop = textureBounds.top;
+
+        if (glyphWidth <= 0 || glyphHeight <= 0) {
+            // Empty glyph (e.g., space)
+            glyphAnalysis->Release();
+            if (renderingParams) renderingParams->Release();
+            fontFace->Release();
+            font->Release();
+            fontFamily->Release();
+            fontCollection->Release();
+            textFormat->Release();
+            outWidth = 1;
+            outHeight = 1;
+            if (outDataSize >= 2) {
+                outData[0] = 0;  // R = outline
+                outData[1] = 0;  // G = text
+            }
+            return;
+        }
+
+        // Add outline padding
+        int outlinePadding = (int)(actualOutline + 0.5f);
+        int renderWidth = glyphWidth + outlinePadding * 2;
+        int renderHeight = glyphHeight + outlinePadding * 2;
+
+        // Check scratch buffer size (3 bytes per pixel for ClearType RGB)
+        size_t clearTypeSize = (size_t)glyphWidth * glyphHeight * 3;
+        size_t renderPixels = (size_t)renderWidth * renderHeight;
+        if (renderPixels > GLYPH_SCRATCH_SIZE || clearTypeSize > GLYPH_SCRATCH_SIZE) {
+            glyphAnalysis->Release();
+            if (renderingParams) renderingParams->Release();
+            fontFace->Release();
+            font->Release();
+            fontFamily->Release();
+            fontCollection->Release();
+            textFormat->Release();
+            outWidth = outHeight = 0;
+            return;
+        }
+
+        // Get ClearType alpha texture (RGB, 3 bytes per pixel)
+        // Use scratch[2] for ClearType/grayscale data (will be reused for dilation later)
+        uint8_t* alphaTextureData = m_glyphScratch[2];
+        bool isClearType = true;
+        hr = glyphAnalysis->CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1,
+            &textureBounds, alphaTextureData, (UINT32)clearTypeSize);
+
+        if (FAILED(hr)) {
+            // Fallback to grayscale if ClearType fails
+            isClearType = false;
+            glyphAnalysis->GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1, &textureBounds);
+            glyphWidth = textureBounds.right - textureBounds.left;
+            glyphHeight = textureBounds.bottom - textureBounds.top;
+            renderWidth = glyphWidth + outlinePadding * 2;
+            renderHeight = glyphHeight + outlinePadding * 2;
+            renderPixels = (size_t)renderWidth * renderHeight;
+            if (glyphWidth > 0 && glyphHeight > 0) {
+                glyphAnalysis->CreateAlphaTexture(DWRITE_TEXTURE_ALIASED_1x1,
+                    &textureBounds, alphaTextureData, (UINT32)(glyphWidth * glyphHeight));
+            }
+        }
+
+        glyphAnalysis->Release();
+
+        // Scratch buffers for processing
+        uint8_t* textData = m_glyphScratch[0];
+        uint8_t* outlineData = m_glyphScratch[1];
+        // Note: m_glyphScratch[2] is used above, but will be reused for tempData after conversion
+
+        // Convert to grayscale with stem darkening
+        // Stem darkening: embolden small text to compensate for gamma-correct blending
+        float stemDarken = 0.0f;
+        if (actualFontSize < 24.0f) {
+            // Progressive darkening: more for smaller text
+            // Range: 0.3 at 8px down to 0 at 24px
+            stemDarken = 0.3f * (1.0f - (actualFontSize - 8.0f) / 16.0f);
+            if (stemDarken < 0.0f) stemDarken = 0.0f;
+        }
+
+        memset(textData, 0, renderPixels);
+        for (int y = 0; y < glyphHeight; y++) {
+            for (int x = 0; x < glyphWidth; x++) {
+                int dstIdx = (y + outlinePadding) * renderWidth + (x + outlinePadding);
+                float alpha;
+
+                if (isClearType) {
+                    // ClearType: RGB coverage values (3 bytes per pixel)
+                    int srcIdx = (y * glyphWidth + x) * 3;
+                    float r = alphaTextureData[srcIdx + 0] / 255.0f;
+                    float g = alphaTextureData[srcIdx + 1] / 255.0f;
+                    float b = alphaTextureData[srcIdx + 2] / 255.0f;
+                    // Average RGB for grayscale coverage
+                    alpha = (r + g + b) / 3.0f;
+                } else {
+                    // Grayscale: single alpha value (1 byte per pixel)
+                    int srcIdx = y * glyphWidth + x;
+                    alpha = alphaTextureData[srcIdx] / 255.0f;
+                }
+
+                // Apply stem darkening (boost alpha for small text)
+                if (stemDarken > 0.0f && alpha > 0.0f) {
+                    alpha = alpha + stemDarken * (1.0f - alpha);
+                    if (alpha > 1.0f) alpha = 1.0f;
+                }
+
+                textData[dstIdx] = (uint8_t)(alpha * 255.0f + 0.5f);
+            }
+        }
+
+        // Now safe to reuse scratch[2] for dilation temp buffer
+        uint8_t* tempData = m_glyphScratch[2];
+
+        // Generate outline via separable dilation
         memset(outlineData, 0, renderPixels);
         if (actualOutline > 0.0f) {
             int dilateRadius = outlinePadding;
             memset(tempData, 0, renderPixels);
 
-            // Pass 1: Horizontal maximum filter
+            // Pass 1: Horizontal max
             for (int y = 0; y < renderHeight; y++) {
                 for (int x = 0; x < renderWidth; x++) {
                     uint8_t maxVal = 0;
@@ -1269,7 +1469,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 }
             }
 
-            // Pass 2: Vertical maximum filter (produces rectangular dilation)
+            // Pass 2: Vertical max
             for (int y = 0; y < renderHeight; y++) {
                 int yStart = (std::max)(0, y - dilateRadius);
                 int yEnd = (std::min)(renderHeight - 1, y + dilateRadius);
@@ -1281,29 +1481,24 @@ float4 main(PS_INPUT input) : SV_TARGET {
                     outlineData[y * renderWidth + x] = maxVal;
                 }
             }
-
-            // Note: This produces a rectangular (diamond-ish) dilation rather than circular.
-            // For text outlines this is visually acceptable and much faster.
-            // True circular dilation would need distance transform (EDT) which is more complex.
         }
 
-        // Downsample to final resolution with dual channels (R=outline, G=text)
-        // Use gamma-correct blending to match DirectWrite's text weight
-        outWidth = renderWidth / supersample;
-        outHeight = renderHeight / supersample;
-        size_t requiredOutSize = (size_t)outWidth * outHeight * 2;  // 2 bytes per pixel
+        // Output size (no supersampling needed - DirectWrite already provides high quality)
+        outWidth = renderWidth;
+        outHeight = renderHeight;
+        size_t requiredOutSize = (size_t)outWidth * outHeight * 2;
         if (requiredOutSize > outDataSize) {
-            // Output buffer too small - cleanup and return empty
-            DeleteObject(hFont);
-            DeleteObject(hbm);
-            DeleteDC(hdc);
+            if (renderingParams) renderingParams->Release();
+            fontFace->Release();
+            font->Release();
+            fontFamily->Release();
+            fontCollection->Release();
+            textFormat->Release();
             outWidth = outHeight = 0;
             return;
         }
 
-        // Precompute gamma LUTs for fast conversion (gamma 2.2)
-        // sRGB to linear: x^2.2, linear to sRGB: x^(1/2.2)
-        // Using static LUTs - computed once, reused across all glyphs
+        // Precompute gamma LUTs (static, computed once)
         static float srgbToLinear[256] = { 0 };
         static float linearToSrgb[256] = { 0 };
         static bool lutsInitialized = false;
@@ -1313,49 +1508,37 @@ float4 main(PS_INPUT input) : SV_TARGET {
             for (int i = 0; i < 256; i++) {
                 float v = i / 255.0f;
                 srgbToLinear[i] = powf(v, gamma);
-                // For inverse: map linear [0,1] scaled to [0,255] back to sRGB
                 linearToSrgb[i] = powf(v, invGamma);
             }
             lutsInitialized = true;
         }
 
-        // Scale factor for accumulating 16 samples (4x4 supersampling)
-        const float invSampleCount = 1.0f / (supersample * supersample);
-
+        // Copy to output with gamma correction
         for (int y = 0; y < outHeight; y++) {
             for (int x = 0; x < outWidth; x++) {
-                float textSum = 0.0f;
-                float outlineSum = 0.0f;
+                int srcIdx = y * renderWidth + x;
+                int dstIdx = (y * outWidth + x) * 2;
 
-                // Gamma-correct averaging using LUT (convert to linear, average, convert back)
-                for (int dy = 0; dy < supersample; dy++) {
-                    for (int dx = 0; dx < supersample; dx++) {
-                        int idx = (y * supersample + dy) * renderWidth + (x * supersample + dx);
-                        textSum += srgbToLinear[textData[idx]];
-                        outlineSum += srgbToLinear[outlineData[idx]];
-                    }
-                }
+                // Convert through gamma LUT for proper blending weight
+                uint8_t textVal = textData[srcIdx];
+                uint8_t outlineVal = outlineData[srcIdx];
 
-                // Average in linear space, then convert back to sRGB via LUT approximation
-                textSum *= invSampleCount;
-                outlineSum *= invSampleCount;
+                // Apply gamma correction for sRGB display
+                float textLinear = srgbToLinear[textVal];
+                float outlineLinear = srgbToLinear[outlineVal];
 
-                // Convert back to sRGB: clamp to [0,1], scale to [0,255], use inverse LUT
-                int textIdx = (int)(textSum * 255.0f + 0.5f);
-                int outlineIdx = (int)(outlineSum * 255.0f + 0.5f);
-                textIdx = textIdx < 0 ? 0 : (textIdx > 255 ? 255 : textIdx);
-                outlineIdx = outlineIdx < 0 ? 0 : (outlineIdx > 255 ? 255 : outlineIdx);
-
-                int pixelIdx = (y * outWidth + x) * 2;
-                outData[pixelIdx + 0] = (uint8_t)(linearToSrgb[outlineIdx] * 255.0f + 0.5f);  // R = outline
-                outData[pixelIdx + 1] = (uint8_t)(linearToSrgb[textIdx] * 255.0f + 0.5f);     // G = text
+                outData[dstIdx + 0] = (uint8_t)(linearToSrgb[(int)(outlineLinear * 255.0f + 0.5f)] * 255.0f + 0.5f);
+                outData[dstIdx + 1] = (uint8_t)(linearToSrgb[(int)(textLinear * 255.0f + 0.5f)] * 255.0f + 0.5f);
             }
         }
 
         // Cleanup
-        DeleteObject(hFont);
-        DeleteObject(hbm);
-        DeleteDC(hdc);
+        if (renderingParams) renderingParams->Release();
+        fontFace->Release();
+        font->Release();
+        fontFamily->Release();
+        fontCollection->Release();
+        textFormat->Release();
     }
 
     // Check if codepoint is an emoji or symbol that needs special font
@@ -1427,34 +1610,36 @@ float4 main(PS_INPUT input) : SV_TARGET {
         return false;
     }
 
-    inline Context::GlyphInfo* Context::GetOrCreateGlyph(const char* fontName, int fontSize, uint32_t charCode, float outlineThickness) {
+    inline Context::GlyphInfo* Context::GetOrCreateGlyph(const char* fontName, float fontSize, uint32_t charCode, float outlineThickness) {
         // Check if this is an emoji that needs special font
         bool isEmoji = IsEmojiCodepoint(charCode);
         const char* effectiveFont = isEmoji ? "Segoe UI Emoji" : fontName;
 
-        // Quantize outline thickness to 0.25px increments (multiply by 4)
+        // Quantize fontSize and outline thickness to 0.25px increments (multiply by 4)
+        int quantizedFontSize = (int)(fontSize * 4.0f + 0.5f);
         int quantizedOutline = (int)(outlineThickness * 4.0f + 0.5f);
 
         // FAST PATH: Check ASCII cache if font params match (avoids string allocation/hashing)
         // Note: ASCII chars never use emoji font, so we can use fontName directly
         if (charCode < 128) {
             FastGlyphCache& fc = m_fastGlyphCache;
-            if (fc.cachedFontSize == fontSize && fc.cachedOutline == quantizedOutline &&
-                fc.cachedFontName == fontName) {
+            if (fc.cachedFontSize == quantizedFontSize && fc.cachedOutline == quantizedOutline &&
+                fc.FontMatches(fontName)) {
                 GlyphInfo* cached = fc.glyphTable[charCode];
                 if (cached) return cached;  // Ultra-fast cache hit
             }
             else {
                 // Font params changed - invalidate fast cache
-                fc.cachedFontName = fontName;
-                fc.cachedFontSize = fontSize;
+                fc.cachedFontPtr = fontName;  // Store pointer for fast comparison
+                fc.cachedFontName = fontName; // Store string for fallback comparison
+                fc.cachedFontSize = quantizedFontSize;
                 fc.cachedOutline = quantizedOutline;
                 memset(fc.glyphTable, 0, sizeof(fc.glyphTable));
             }
         }
 
         // Use effective font (emoji font for emoji codepoints) in the cache key
-        GlyphKey key = { effectiveFont, fontSize, charCode, quantizedOutline };
+        GlyphKey key = { effectiveFont, quantizedFontSize, charCode, quantizedOutline };
 
         auto it = m_atlas.glyphs.find(key);
         if (it != m_atlas.glyphs.end()) {
@@ -1467,10 +1652,12 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
         // Cache miss: rasterize and add to atlas (uses m_glyphScratch[3] for output)
         int glyphWidth, glyphHeight;
+        int boundsLeft, boundsTop;  // Texture bounds offset from glyph origin
+        float advanceWidth;  // Precise advance width for proper spacing
         ABC abc;
         TEXTMETRICA tm;
         uint8_t* glyphData = m_glyphScratch[3];  // Pre-allocated output buffer
-        RasterizeGlyph(key, glyphWidth, glyphHeight, glyphData, GLYPH_SCRATCH_SIZE, abc, tm);
+        RasterizeGlyph(key, glyphWidth, glyphHeight, glyphData, GLYPH_SCRATCH_SIZE, abc, tm, boundsLeft, boundsTop, advanceWidth);
 
         if (glyphWidth == 0 || glyphHeight == 0) {
             return nullptr;  // Glyph rasterization failed
@@ -1506,12 +1693,23 @@ float4 main(PS_INPUT input) : SV_TARGET {
         // Note: key.outlineThickness is stored as value*4, convert back to actual pixels
         float actualOutlinePixels = key.outlineThickness * 0.25f;
 
-        // bearingX: negative outline thickness (bitmap starts left of cursor)
-        glyph.bearingX = -actualOutlinePixels;
-        glyph.bearingY = (float)tm.tmAscent + actualOutlinePixels;
+        // bearingX: horizontal offset from cursor to left edge of bitmap
+        // boundsLeft is the offset from origin to glyph pixels, minus outline padding for full bitmap
+        glyph.bearingX = (float)boundsLeft - actualOutlinePixels;
 
-        // advanceX: use bitmap width for proper spacing
-        glyph.advanceX = (float)glyphWidth;
+        // bearingY: vertical offset from text top (y parameter) to bitmap top
+        // y (text top) + ascent = baseline
+        // bitmap top = baseline + boundsTop - outlinePadding
+        // So: bitmap top = y + ascent + boundsTop - outlinePadding
+        // We want: bitmap_y = y - bearingY, so: bearingY = -ascent - boundsTop + outlinePadding
+        glyph.bearingY = -(float)tm.tmAscent - (float)boundsTop + actualOutlinePixels;
+
+        // advanceX: use the precise float advance width from DirectWrite
+        // This avoids rounding errors that cause letter spacing issues
+        glyph.advanceX = advanceWidth;
+
+        // lineHeight: font line height for MeasureTextHeight (ascent + descent)
+        glyph.lineHeight = (float)tm.tmHeight;
 
         m_atlas.glyphs[key] = glyph;
         GlyphInfo* result = &m_atlas.glyphs[key];
@@ -1937,7 +2135,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
     }
 
 
-    inline float Context::MeasureText(const char* text, const char* fontName, int fontSize, float outlineThickness) {
+    inline float Context::MeasureText(const char* text, const char* fontName, float fontSize, float outlineThickness) {
         if (!text || !*text) return 0.0f;
 
         float width = 0.0f;
@@ -1951,18 +2149,54 @@ float4 main(PS_INPUT input) : SV_TARGET {
         return width;
     }
 
-    inline float Context::MeasureTextHeight(const char* fontName, int fontSize, float outlineThickness) {
+    inline float Context::MeasureTextHeight(const char* fontName, float fontSize, float outlineThickness) {
         // Get height from a reference glyph (capital 'M' is standard for font metrics)
         GlyphInfo* glyph = GetOrCreateGlyph(fontName, fontSize, 'M', outlineThickness);
         if (glyph) {
-            return glyph->height;
+            // Use font line height (ascent + descent) + outline padding, not bitmap height
+            return glyph->lineHeight + outlineThickness * 2.0f;
         }
         // Fallback: approximate height based on font size + outline
         return (float)fontSize + outlineThickness * 2.0f;
     }
 
+    inline float Context::MeasureTextToColumn(const char* text, const char* fontName, float fontSize, int column, float outlineThickness) {
+        if (!text || !*text || column <= 0) return 0.0f;
 
-    inline void Context::DrawTextA(const char* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor, float outlineThickness, TextAlign align) {
+        float width = 0.0f;
+        int col = 0;
+        while (*text && col < column) {
+            uint32_t codepoint = DecodeUTF8(text);
+            GlyphInfo* glyph = GetOrCreateGlyph(fontName, fontSize, codepoint, outlineThickness);
+            if (glyph) {
+                width += glyph->advanceX;
+            }
+            col++;
+        }
+        return width;
+    }
+
+    inline int Context::GetCodepointCount(const char* text) {
+        if (!text) return 0;
+        int count = 0;
+        while (*text) {
+            unsigned char c = (unsigned char)*text;
+            if (c < 0x80) text += 1;
+            else if ((c & 0xE0) == 0xC0) text += 2;
+            else if ((c & 0xF0) == 0xE0) text += 3;
+            else if ((c & 0xF8) == 0xF0) text += 4;
+            else text += 1;  // Invalid UTF-8, skip byte
+            count++;
+        }
+        return count;
+    }
+
+    inline float Context::GetCodepointAdvance(const char* fontName, float fontSize, uint32_t codepoint, float outlineThickness) {
+        GlyphInfo* glyph = GetOrCreateGlyph(fontName, fontSize, codepoint, outlineThickness);
+        return glyph ? glyph->advanceX : 0.0f;
+    }
+
+    inline void Context::DrawTextA(const char* text, float x, float y, const char* fontName, float fontSize, Color color, Color outlineColor, float outlineThickness, TextAlign align) {
         if (!text || !*text) return;
 
         // Calculate alignment offset
@@ -1994,7 +2228,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
             // Optionally pixel-snap X for sharpness (disable for smooth animations)
             float glyphX = m_textPixelSnap ? floorf(cursorX + glyph->bearingX + 0.5f) : (cursorX + glyph->bearingX);
-            float glyphY = baseY;
+            float glyphY = baseY - glyph->bearingY;
             float x0 = glyphX;
             float y0 = glyphY;
             float x1 = glyphX + glyph->width;
@@ -2015,7 +2249,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
         }
     }
 
-    inline void Context::DrawTextW(const wchar_t* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor, float outlineThickness, TextAlign align) {
+    inline void Context::DrawTextW(const wchar_t* text, float x, float y, const char* fontName, float fontSize, Color color, Color outlineColor, float outlineThickness, TextAlign align) {
         if (!text || !*text) return;
 
         // Convert wchar_t to UTF-8 using pre-allocated member buffer (avoids stack allocation)
@@ -2025,12 +2259,52 @@ float4 main(PS_INPUT input) : SV_TARGET {
         DrawTextA(m_utf8ConvBuffer, x, y, fontName, fontSize, color, outlineColor, outlineThickness, align);
     }
 
-    inline void Context::DrawText(const char* text, float x, float y, const char* fontName, int fontSize, Color color, Color outlineColor, float outlineThickness, TextAlign align) {
+    inline void Context::DrawText(const char* text, float x, float y, const char* fontName, float fontSize, Color color, Color outlineColor, float outlineThickness, TextAlign align) {
         DrawTextA(text, x, y, fontName, fontSize, color, outlineColor, outlineThickness, align);
     }
 
+    // Draw text and return width in single pass - combines DrawText + MeasureText for efficiency
+    inline float Context::DrawTextReturnWidth(const char* text, float x, float y, const char* fontName, float fontSize, Color color, Color outlineColor, float outlineThickness) {
+        if (!text || !*text) return 0.0f;
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        float cursorX = x;
+        uint32_t c = color.Pack();
+        uint32_t oc = outlineColor.Pack();
+        uint32_t params = PACK_PARAMS(1);
+
+        float baseY = m_textPixelSnap ? floorf(y + 0.5f) : y;
+
+        while (*text) {
+            uint32_t codepoint = DecodeUTF8(text);
+            GlyphInfo* glyph = GetOrCreateGlyph(fontName, fontSize, codepoint, outlineThickness);
+            if (!glyph) continue;
+
+            if (frame.writeOffset + 6 > MAX_VERTICES) break;
+
+            float glyphX = m_textPixelSnap ? floorf(cursorX + glyph->bearingX + 0.5f) : (cursorX + glyph->bearingX);
+            float glyphY = baseY - glyph->bearingY;
+            float x0 = glyphX;
+            float y0 = glyphY;
+            float x1 = glyphX + glyph->width;
+            float y1 = glyphY + glyph->height;
+
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+            v[0] = { x0, y0, glyph->u0, glyph->v0, c, oc, params };
+            v[1] = { x1, y0, glyph->u1, glyph->v0, c, oc, params };
+            v[2] = { x1, y1, glyph->u1, glyph->v1, c, oc, params };
+            v[3] = { x0, y0, glyph->u0, glyph->v0, c, oc, params };
+            v[4] = { x1, y1, glyph->u1, glyph->v1, c, oc, params };
+            v[5] = { x0, y1, glyph->u0, glyph->v1, c, oc, params };
+
+            frame.writeOffset += 6;
+            cursorX += glyph->advanceX;
+        }
+        return cursorX - x;  // Return total width
+    }
+
     // Draw text with fixed character spacing - each codepoint advances by charWidth regardless of glyph size
-    inline void Context::DrawTextMonospace(const char* text, float x, float y, const char* fontName, int fontSize, float charWidth, Color color, Color outlineColor, float outlineThickness) {
+    inline void Context::DrawTextMonospace(const char* text, float x, float y, const char* fontName, float fontSize, float charWidth, Color color, Color outlineColor, float outlineThickness) {
         if (!text || !*text) return;
 
         FrameContext& frame = m_frames[m_currentFrame];
@@ -2062,7 +2336,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
             // Optionally pixel-snap X for sharpness
             float rawX = cursorX + glyph->bearingX + glyphOffset;
             float glyphX = m_textPixelSnap ? floorf(rawX + 0.5f) : rawX;
-            float glyphY = baseY;
+            float glyphY = baseY - glyph->bearingY;
             float x0 = glyphX;
             float y0 = glyphY;
             float x1 = glyphX + glyph->width;
@@ -3138,7 +3412,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
         }
     }
 
-    inline void Context::DrawTextMultiColor(const char* text, float x, float y, const char* fontName, int fontSize, const Color* colors, int colorCount, Color outlineColor, float outlineThickness, TextAlign align) {
+    inline void Context::DrawTextMultiColor(const char* text, float x, float y, const char* fontName, float fontSize, const Color* colors, int colorCount, Color outlineColor, float outlineThickness, TextAlign align) {
         if (!text || !*text || colorCount == 0) return;
 
         // Calculate alignment offset
@@ -3173,7 +3447,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
             // Optionally pixel-snap for sharpness
             float glyphX = m_textPixelSnap ? floorf(cursorX + glyph->bearingX + 0.5f) : (cursorX + glyph->bearingX);
-            float glyphY = baseY;
+            float glyphY = baseY - glyph->bearingY;
             float x0 = glyphX;
             float y0 = glyphY;
             float x1 = glyphX + glyph->width;
@@ -3693,6 +3967,32 @@ float4 main(PS_INPUT input) : SV_TARGET {
         UINT frameCount = 0;
         if (FAILED(decoder->GetFrameCount(&frameCount)) || frameCount == 0) return 0;
 
+        // Get global/logical screen size from GIF metadata
+        UINT canvasWidth = 0, canvasHeight = 0;
+        ComPtr<IWICMetadataQueryReader> globalMeta;
+        if (SUCCEEDED(decoder->GetMetadataQueryReader(&globalMeta))) {
+            PROPVARIANT propVar;
+            PropVariantInit(&propVar);
+            if (SUCCEEDED(globalMeta->GetMetadataByName(L"/logscrdesc/Width", &propVar)) && propVar.vt == VT_UI2) {
+                canvasWidth = propVar.uiVal;
+            }
+            PropVariantClear(&propVar);
+            PropVariantInit(&propVar);
+            if (SUCCEEDED(globalMeta->GetMetadataByName(L"/logscrdesc/Height", &propVar)) && propVar.vt == VT_UI2) {
+                canvasHeight = propVar.uiVal;
+            }
+            PropVariantClear(&propVar);
+        }
+
+        // Fallback: get size from first frame if metadata unavailable
+        if (canvasWidth == 0 || canvasHeight == 0) {
+            ComPtr<IWICBitmapFrameDecode> firstFrame;
+            if (SUCCEEDED(decoder->GetFrame(0, &firstFrame))) {
+                firstFrame->GetSize(&canvasWidth, &canvasHeight);
+            }
+        }
+        if (canvasWidth == 0 || canvasHeight == 0) return 0;
+
         AnimatedTextureHandle anim = {};
         anim.frameCount = 0;
         anim.loopCount = 0;  // Default infinite loop
@@ -3701,60 +4001,133 @@ float4 main(PS_INPUT input) : SV_TARGET {
         anim.loopCounter = 0;
         anim.playing = true;
         anim.valid = true;
+        anim.width = (float)canvasWidth;
+        anim.height = (float)canvasHeight;
 
         // Limit frames to MAX_ANIMATION_FRAMES
         UINT maxFrames = (frameCount < MAX_ANIMATION_FRAMES) ? frameCount : MAX_ANIMATION_FRAMES;
 
-        // Process each frame
+        // Allocate canvas buffer for frame compositing (RGBA)
+        size_t canvasSize = (size_t)canvasWidth * canvasHeight * 4;
+        std::vector<uint8_t> canvas(canvasSize, 0);          // Current composited canvas
+        std::vector<uint8_t> previousCanvas(canvasSize, 0);  // For disposal method 3 (restore to previous)
+
+        // Process each frame with proper compositing
         for (UINT i = 0; i < maxFrames; i++) {
             ComPtr<IWICBitmapFrameDecode> frame;
             if (FAILED(decoder->GetFrame(i, &frame))) continue;
 
-            // Get frame delay from metadata
+            // Get frame metadata
             uint32_t delay = 100;  // Default 100ms
+            uint32_t disposal = 0; // 0=unspecified, 1=none, 2=background, 3=previous
+            UINT frameLeft = 0, frameTop = 0;
+            UINT frameWidth = 0, frameHeight = 0;
+            frame->GetSize(&frameWidth, &frameHeight);
+
             ComPtr<IWICMetadataQueryReader> metaReader;
             if (SUCCEEDED(frame->GetMetadataQueryReader(&metaReader))) {
                 PROPVARIANT propVar;
+
+                // Get delay
                 PropVariantInit(&propVar);
-                // GIF delay is in 1/100th seconds
-                if (SUCCEEDED(metaReader->GetMetadataByName(L"/grctlext/Delay", &propVar))) {
-                    if (propVar.vt == VT_UI2) {
-                        delay = propVar.uiVal * 10;  // Convert to milliseconds
-                        if (delay == 0) delay = 100;  // GIF spec: 0 means use default
-                    }
-                    PropVariantClear(&propVar);
+                if (SUCCEEDED(metaReader->GetMetadataByName(L"/grctlext/Delay", &propVar)) && propVar.vt == VT_UI2) {
+                    delay = propVar.uiVal * 10;  // Convert to milliseconds
+                    if (delay == 0) delay = 100;  // GIF spec: 0 means use default
                 }
+                PropVariantClear(&propVar);
+
+                // Get disposal method
+                PropVariantInit(&propVar);
+                if (SUCCEEDED(metaReader->GetMetadataByName(L"/grctlext/Disposal", &propVar)) && propVar.vt == VT_UI1) {
+                    disposal = propVar.bVal;
+                }
+                PropVariantClear(&propVar);
+
+                // Get frame position
+                PropVariantInit(&propVar);
+                if (SUCCEEDED(metaReader->GetMetadataByName(L"/imgdesc/Left", &propVar)) && propVar.vt == VT_UI2) {
+                    frameLeft = propVar.uiVal;
+                }
+                PropVariantClear(&propVar);
+                PropVariantInit(&propVar);
+                if (SUCCEEDED(metaReader->GetMetadataByName(L"/imgdesc/Top", &propVar)) && propVar.vt == VT_UI2) {
+                    frameTop = propVar.uiVal;
+                }
+                PropVariantClear(&propVar);
             }
 
-            // Convert to RGBA
+            // Convert frame to RGBA
             ComPtr<IWICFormatConverter> converter;
             if (FAILED(m_wicFactory->CreateFormatConverter(&converter))) continue;
             if (FAILED(converter->Initialize(frame.ptr, GUID_WICPixelFormat32bppRGBA,
                 WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) continue;
 
-            UINT width, height;
-            converter->GetSize(&width, &height);
+            // Decode frame pixels
+            size_t framePixelSize = (size_t)frameWidth * frameHeight * 4;
+            uint8_t* framePixels = EnsureImageBuffer(framePixelSize);
+            if (!framePixels) continue;
+            if (FAILED(converter->CopyPixels(nullptr, frameWidth * 4,
+                (UINT)framePixelSize, framePixels))) continue;
 
-            // Store dimensions from first frame
-            if (i == 0) {
-                anim.width = (float)width;
-                anim.height = (float)height;
+            // Save canvas state before compositing (for disposal method 3)
+            if (disposal == 3) {
+                memcpy(previousCanvas.data(), canvas.data(), canvasSize);
             }
 
-            // Use reusable decode buffer instead of allocating per-frame
-            size_t pixelSize = (size_t)width * height * 4;
-            uint8_t* pixels = EnsureImageBuffer(pixelSize);
-            if (!pixels) continue;
-            if (FAILED(converter->CopyPixels(nullptr, width * 4,
-                (UINT)pixelSize, pixels))) continue;
+            // Composite frame onto canvas (only overwrite where frame alpha > 0)
+            for (UINT fy = 0; fy < frameHeight; fy++) {
+                UINT canvasY = frameTop + fy;
+                if (canvasY >= canvasHeight) break;
 
-            // Register frame as regular texture
-            uint32_t frameId = RegisterTexture(pixels, (int)width, (int)height);
+                for (UINT fx = 0; fx < frameWidth; fx++) {
+                    UINT canvasX = frameLeft + fx;
+                    if (canvasX >= canvasWidth) break;
+
+                    size_t srcIdx = ((size_t)fy * frameWidth + fx) * 4;
+                    size_t dstIdx = ((size_t)canvasY * canvasWidth + canvasX) * 4;
+
+                    uint8_t srcAlpha = framePixels[srcIdx + 3];
+                    if (srcAlpha > 0) {
+                        // Overwrite canvas pixel with frame pixel
+                        canvas[dstIdx + 0] = framePixels[srcIdx + 0];
+                        canvas[dstIdx + 1] = framePixels[srcIdx + 1];
+                        canvas[dstIdx + 2] = framePixels[srcIdx + 2];
+                        canvas[dstIdx + 3] = framePixels[srcIdx + 3];
+                    }
+                    // If srcAlpha == 0, keep existing canvas pixel (transparent pixels don't overwrite)
+                }
+            }
+
+            // Register the composited canvas as this frame's texture
+            uint32_t frameId = RegisterTexture(canvas.data(), (int)canvasWidth, (int)canvasHeight);
             if (frameId == 0) continue;
 
             anim.frameIds[anim.frameCount] = frameId;
             anim.delays[anim.frameCount] = delay;
             anim.frameCount++;
+
+            // Apply disposal method for next frame
+            switch (disposal) {
+                case 2:  // Restore to background (clear the frame area)
+                    for (UINT fy = 0; fy < frameHeight; fy++) {
+                        UINT canvasY = frameTop + fy;
+                        if (canvasY >= canvasHeight) break;
+                        for (UINT fx = 0; fx < frameWidth; fx++) {
+                            UINT canvasX = frameLeft + fx;
+                            if (canvasX >= canvasWidth) break;
+                            size_t dstIdx = ((size_t)canvasY * canvasWidth + canvasX) * 4;
+                            canvas[dstIdx + 0] = 0;
+                            canvas[dstIdx + 1] = 0;
+                            canvas[dstIdx + 2] = 0;
+                            canvas[dstIdx + 3] = 0;
+                        }
+                    }
+                    break;
+                case 3:  // Restore to previous
+                    memcpy(canvas.data(), previousCanvas.data(), canvasSize);
+                    break;
+                // case 0, 1: Do nothing, keep current canvas for next frame
+            }
         }
 
         if (anim.frameCount == 0) return 0;

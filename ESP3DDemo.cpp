@@ -1769,6 +1769,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int) {
     g_draw->Init(g_device, g_ctx, g_swap);
     g_draw->SetTextAntialiasing(false);
     g_draw->SetShapeAntialiasing(true);
+    g_draw->SetTextPixelSnapping(true);
 
     // Initialize GUI
     g_gui.Init(g_draw, g_hwnd);

@@ -1169,9 +1169,10 @@ namespace D3D11ESP {
         // Helper for skeleton occlusion (defined after LevelGeometry)
         inline bool CheckPointVisible(const Vec3& worldPos) const;
 
-        // Cached cardinal text widths (updated when font size changes)
+        // Cached cardinal text metrics (updated when font size changes)
         mutable float m_cachedCardinalWidths[4] = {0, 0, 0, 0};  // N, S, E, W
-        mutable int m_cachedCardinalFontSize = 0;
+        mutable float m_cachedCardinalTextHeight = 0;
+        mutable float m_cachedCardinalFontSize = 0;
         mutable float m_cachedCardinalOutline = -1.0f;
 
     public:
@@ -1673,9 +1674,9 @@ namespace D3D11ESP {
         // HELPER FUNCTIONS
         // ========================================================================
 
-        // DPI-scaled font size helper
-        int ScaledFontSize(int baseSize) const {
-            return (int)(baseSize * m_config.dpiScale + 0.5f);
+        // DPI-scaled font size helper (supports fractional sizes)
+        float ScaledFontSize(float baseSize) const {
+            return baseSize * m_config.dpiScale;
         }
 
         // Get or create a hash for an item name (cached across frames)
@@ -2024,9 +2025,10 @@ namespace D3D11ESP {
         // Render FOV stacks
         void RenderFOVStacks() {
             const auto& cfg = m_config.itemESP;
-            int nameFontSz = ScaledFontSize(14);
-            int distFontSz = ScaledFontSize(12);
+            float nameFontSz = ScaledFontSize(14.0f);
+            float distFontSz = ScaledFontSize(12.0f);
             float outline = m_config.outlineThickness;
+            float nameTextH = m_draw->MeasureTextHeight("Segoe UI", nameFontSz, outline);
 
             for (int i = 0; i < m_fovStackCount; i++) {
                 const FOVStack& stack = m_fovStacks[i];
@@ -2064,7 +2066,7 @@ namespace D3D11ESP {
 
                 // Draw distance below name
                 if (cfg.showDistance) {
-                    DrawTextWithOutline(labelX, labelY + nameFontSz + 2.0f, distLabel,
+                    DrawTextWithOutline(labelX, labelY + nameTextH + 2.0f, distLabel,
                                        m_config.colors.textSecondary, true);
                 }
             }
@@ -2132,9 +2134,11 @@ namespace D3D11ESP {
 
             // Scale label dimensions with DPI, use MeasureText for accuracy
             // IMPORTANT: Pass outlineThickness to MeasureText to match DrawText rendering
-            int nameFontSz = ScaledFontSize(16);
-            int descFontSz = ScaledFontSize(14);
+            float nameFontSz = ScaledFontSize(16.0f);
+            float descFontSz = ScaledFontSize(14.0f);
             float outline = m_config.outlineThickness;
+            float nameTextH = m_draw->MeasureTextHeight("Segoe UI", nameFontSz, outline);
+            float descTextH = m_draw->MeasureTextHeight("Segoe UI", descFontSz, outline);
 
             // Build the actual display string to measure (includes distance suffix if AfterName)
             char displayName[NAME_MAX_LEN + 32];
@@ -2145,7 +2149,7 @@ namespace D3D11ESP {
             }
 
             float labelW = m_draw->MeasureText(displayName, "Segoe UI", nameFontSz, outline) + outline * 2 + 8.0f;
-            float labelH = (float)nameFontSz;
+            float labelH = nameTextH;
 
             switch (cfg.displayMode) {
                 case ItemDisplayMode::Minimal:
@@ -2157,7 +2161,7 @@ namespace D3D11ESP {
 
                 case ItemDisplayMode::NameOnly:
                 case ItemDisplayMode::DotWithName:
-                    labelPos = Vec2(item.screenPos.x, item.screenPos.y - cfg.iconSize - nameFontSz - 4);
+                    labelPos = Vec2(item.screenPos.x, item.screenPos.y - cfg.iconSize - nameTextH - 4);
                     break;
 
                 case ItemDisplayMode::LineToName:
@@ -2171,8 +2175,8 @@ namespace D3D11ESP {
                     needsConnector = true;
                     isBoxMode = true;
                     labelW += cfg.boxPadding * 2;
-                    labelH = (float)nameFontSz + cfg.boxPadding * 2;
-                    if (cfg.showDescription && item.description[0] != '\0') labelH += (float)descFontSz + 4.0f;
+                    labelH = nameTextH + cfg.boxPadding * 2;
+                    if (cfg.showDescription && item.description[0] != '\0') labelH += descTextH + 4.0f;
                     labelPos = Vec2(item.screenPos.x + cfg.lineLength * 0.7f,
                                    item.screenPos.y - cfg.lineLength * 0.7f);
                     break;
@@ -2180,14 +2184,14 @@ namespace D3D11ESP {
                 case ItemDisplayMode::Full:
                     isBoxMode = true;
                     labelW += cfg.boxPadding * 2;
-                    labelH = (float)nameFontSz + cfg.boxPadding * 2;
-                    if (cfg.showDescription && item.description[0] != '\0') labelH += (float)descFontSz + 4.0f;
+                    labelH = nameTextH + cfg.boxPadding * 2;
+                    if (cfg.showDescription && item.description[0] != '\0') labelH += descTextH + 4.0f;
                     labelPos = Vec2(item.screenPos.x, item.screenPos.y - cfg.iconSize - labelH - 4);
                     break;
 
                 case ItemDisplayMode::DistanceBased:
                 default:
-                    labelPos = Vec2(item.screenPos.x, item.screenPos.y - cfg.iconSize - nameFontSz - 4);
+                    labelPos = Vec2(item.screenPos.x, item.screenPos.y - cfg.iconSize - nameTextH - 4);
                     break;
             }
 
@@ -2427,7 +2431,7 @@ namespace D3D11ESP {
                     return;
             }
 
-            m_draw->DrawText(distStr, distX, distY, "Segoe UI", ScaledFontSize(14), m_config.colors.textSecondary,
+            m_draw->DrawText(distStr, distX, distY, "Segoe UI", ScaledFontSize(14.0f), m_config.colors.textSecondary,
                             m_config.colors.textShadow, m_config.outlineThickness,
                             MinimalD3D11::TextAlign::Center);
         }
@@ -2456,10 +2460,13 @@ namespace D3D11ESP {
             }
 
             // Draw name centered at label position
-            int nameFontSz = ScaledFontSize(16);
-            int distFontSz = ScaledFontSize(14);
+            float nameFontSz = ScaledFontSize(16.0f);
+            float distFontSz = ScaledFontSize(14.0f);
+            float outline = m_config.outlineThickness;
+            float nameTextH = m_draw->MeasureTextHeight("Segoe UI", nameFontSz, outline);
+            float distTextH = m_draw->MeasureTextHeight("Segoe UI", distFontSz, outline);
             m_draw->DrawText(displayName, labelPos.x, labelPos.y, "Segoe UI", nameFontSz, color,
-                            m_config.colors.textShadow, m_config.outlineThickness,
+                            m_config.colors.textShadow, outline,
                             MinimalD3D11::TextAlign::Center);
 
             // Draw distance at configured position (independent of style)
@@ -2469,11 +2476,11 @@ namespace D3D11ESP {
 
                 switch (cfg.distancePosition) {
                     case DistancePosition::AboveName:
-                        distY = labelPos.y - distFontSz - 2;
+                        distY = labelPos.y - distTextH - 2;
                         distX = labelPos.x;
                         break;
                     case DistancePosition::BelowName:
-                        distY = labelPos.y + nameFontSz + 2;
+                        distY = labelPos.y + nameTextH + 2;
                         distX = labelPos.x;
                         break;
                     case DistancePosition::BelowIcon:
@@ -2484,7 +2491,7 @@ namespace D3D11ESP {
                 }
 
                 m_draw->DrawText(distStr, distX, distY, "Segoe UI", distFontSz, m_config.colors.textSecondary,
-                                m_config.colors.textShadow, m_config.outlineThickness,
+                                m_config.colors.textShadow, outline,
                                 MinimalD3D11::TextAlign::Center);
             }
         }
@@ -2514,9 +2521,11 @@ namespace D3D11ESP {
 
             // Calculate box size - scale with DPI, use MeasureText for accuracy
             // IMPORTANT: Pass outlineThickness to MeasureText to match DrawText rendering
-            int nameFontSz = ScaledFontSize(16);
-            int descFontSz = ScaledFontSize(14);
+            float nameFontSz = ScaledFontSize(16.0f);
+            float descFontSz = ScaledFontSize(14.0f);
             float outline = m_config.outlineThickness;
+            float nameTextH = m_draw->MeasureTextHeight("Segoe UI", nameFontSz, outline);
+            float descTextH = m_draw->MeasureTextHeight("Segoe UI", descFontSz, outline);
             float textWidth = m_draw->MeasureText(displayName, "Segoe UI", nameFontSz, outline);
             float descWidth = (cfg.showDescription && item.description[0] != '\0')
                 ? m_draw->MeasureText(item.description, "Segoe UI", descFontSz, outline) : 0.0f;
@@ -2525,9 +2534,9 @@ namespace D3D11ESP {
             float boxWidth = maxTextWidth + cfg.boxPadding * 2 + outline * 2;
 
             // Calculate content height (text only, no extra padding between lines)
-            float contentHeight = (float)nameFontSz;
+            float contentHeight = nameTextH;
             if (cfg.showDescription && item.description[0] != '\0') {
-                contentHeight += 4.0f + (float)descFontSz;  // 4px gap between name and description
+                contentHeight += 4.0f + descTextH;  // 4px gap between name and description
             }
             float boxHeight = contentHeight + cfg.boxPadding * 2;
 
@@ -2547,21 +2556,18 @@ namespace D3D11ESP {
 
             // Draw name centered (use box center X for perfect centering)
             // Vertical centering: place text so its visual center aligns with box center
-            // Font descenders (g, y, p) take ~20% of font height but most text doesn't use them
-            // Offset text up by ~10% of font size to visually center the x-height
             float boxCenterX = boxX + boxWidth / 2;
             float boxCenterY = boxY + boxHeight / 2;
             bool hasDesc = cfg.showDescription && item.description[0] != '\0';
-            float descenderOffset = (float)nameFontSz * 0.1f;  // Shift up to compensate for descender space
 
             float textY;
             if (hasDesc) {
                 // Two lines: position name above center, description below
-                float totalTextHeight = (float)nameFontSz + 4.0f + (float)descFontSz;
-                textY = boxCenterY - totalTextHeight / 2 - descenderOffset;
+                float totalTextHeight = nameTextH + 4.0f + descTextH;
+                textY = boxCenterY - totalTextHeight / 2;
             } else {
                 // Single line: center vertically in box
-                textY = boxCenterY - (float)nameFontSz / 2 - descenderOffset;
+                textY = boxCenterY - nameTextH / 2;
             }
 
             m_draw->DrawText(displayName, boxCenterX, textY, "Segoe UI", nameFontSz, color,
@@ -2570,7 +2576,7 @@ namespace D3D11ESP {
 
             // Draw description
             if (hasDesc) {
-                textY += (float)nameFontSz + 4.0f;
+                textY += nameTextH + 4.0f;
                 m_draw->DrawText(item.description, boxCenterX, textY, "Segoe UI", descFontSz,
                                 m_config.colors.textSecondary, m_config.colors.textShadow,
                                 m_config.outlineThickness, MinimalD3D11::TextAlign::Center);
@@ -2580,11 +2586,12 @@ namespace D3D11ESP {
             if (hasDistStr) {
                 float distX = item.screenPos.x;
                 float distY;
-                int distFontSz = ScaledFontSize(14);
+                float distFontSz = ScaledFontSize(14.0f);
+                float distTextH = m_draw->MeasureTextHeight("Segoe UI", distFontSz, outline);
 
                 switch (cfg.distancePosition) {
                     case DistancePosition::AboveName:
-                        distY = boxY - distFontSz - 2;
+                        distY = boxY - distTextH - 2;
                         distX = labelPos.x;
                         break;
                     case DistancePosition::BelowName:
@@ -2723,22 +2730,23 @@ namespace D3D11ESP {
         void RenderCornerBox(const Rect& box, const MinimalD3D11::Color& color, float cornerLen, float thickness) {
             float x = box.x, y = box.y, w = box.width, h = box.height;
             float len = (std::min)(cornerLen, (std::min)(w, h) / 3);
+            float t = thickness;
 
-            // Top-left corner
-            m_draw->DrawLine(x, y, x + len, y, thickness, color);
-            m_draw->DrawLine(x, y, x, y + len, thickness, color);
+            // Top-left corner (horizontal includes corner, vertical starts below)
+            m_draw->DrawRect(x, y, len, t, color);
+            m_draw->DrawRect(x, y + t, t, len - t, color);
 
             // Top-right corner
-            m_draw->DrawLine(x + w, y, x + w - len, y, thickness, color);
-            m_draw->DrawLine(x + w, y, x + w, y + len, thickness, color);
+            m_draw->DrawRect(x + w - len, y, len, t, color);
+            m_draw->DrawRect(x + w - t, y + t, t, len - t, color);
 
-            // Bottom-left corner
-            m_draw->DrawLine(x, y + h, x + len, y + h, thickness, color);
-            m_draw->DrawLine(x, y + h, x, y + h - len, thickness, color);
+            // Bottom-left corner (horizontal includes corner, vertical ends above)
+            m_draw->DrawRect(x, y + h - t, len, t, color);
+            m_draw->DrawRect(x, y + h - len, t, len - t, color);
 
             // Bottom-right corner
-            m_draw->DrawLine(x + w, y + h, x + w - len, y + h, thickness, color);
-            m_draw->DrawLine(x + w, y + h, x + w, y + h - len, thickness, color);
+            m_draw->DrawRect(x + w - len, y + h - t, len, t, color);
+            m_draw->DrawRect(x + w - t, y + h - len, t, len - t, color);
         }
 
         void RenderDashedBox(const Rect& box, const MinimalD3D11::Color& color, float thickness) {
@@ -2873,7 +2881,7 @@ namespace D3D11ESP {
                 snprintf(hpStr, sizeof(hpStr), "%.0f%%", healthPercent * 100);
                 float textX = box.x + box.width / 2;
                 float textY = isVertical ? barY + barH / 2 : barY + barH + 2;
-                m_draw->DrawText(hpStr, textX, textY, "Segoe UI", ScaledFontSize(14), m_config.colors.textPrimary,
+                m_draw->DrawText(hpStr, textX, textY, "Segoe UI", ScaledFontSize(14.0f), m_config.colors.textPrimary,
                                 m_config.colors.textShadow, m_config.outlineThickness, MinimalD3D11::TextAlign::Center);
             }
         }
@@ -2963,8 +2971,8 @@ namespace D3D11ESP {
             if (cfg.namePosition == PlayerTextPosition::Hidden) return;
 
             const Rect& box = player.screenBox;
-            int fontSize = ScaledFontSize((int)cfg.fontSize);
-            float textHeight = (float)fontSize;
+            float fontSize = ScaledFontSize(cfg.fontSize);
+            float textHeight = m_draw->MeasureTextHeight("Segoe UI", fontSize, m_config.outlineThickness);
 
             // Build display string buffer
             char displayText[NAME_MAX_LEN + 32];
@@ -2988,8 +2996,8 @@ namespace D3D11ESP {
             if (cfg.distanceWithName) return;
 
             const Rect& box = player.screenBox;
-            int distFontSz = ScaledFontSize(15);
-            float textHeight = (float)distFontSz;
+            float distFontSz = ScaledFontSize(15.0f);
+            float textHeight = m_draw->MeasureTextHeight("Segoe UI", distFontSz, m_config.outlineThickness);
 
             char distStr[32];
             snprintf(distStr, sizeof(distStr), "%.0fm", player.worldDistance);
@@ -2999,8 +3007,9 @@ namespace D3D11ESP {
 
             // Offset if name is at same position
             if (cfg.showName && cfg.namePosition == cfg.distancePosition) {
-                int nameFontSz = ScaledFontSize((int)cfg.fontSize);
-                textY += (cfg.distancePosition == PlayerTextPosition::AboveBox) ? -(float)nameFontSz - 2 : (float)nameFontSz + 2;
+                float nameFontSz = ScaledFontSize(cfg.fontSize);
+                float nameHeight = m_draw->MeasureTextHeight("Segoe UI", nameFontSz, m_config.outlineThickness);
+                textY += (cfg.distancePosition == PlayerTextPosition::AboveBox) ? -nameHeight - 2 : nameHeight + 2;
             }
 
             m_draw->DrawText(distStr, textX, textY, "Segoe UI", distFontSz, m_config.colors.textSecondary,
@@ -3194,15 +3203,16 @@ namespace D3D11ESP {
             // Cardinal directions - properly measured and centered
             if (cfg.showCardinals) {
                 float angle = cfg.rotateWithPlayer ? -m_playerFacing : 0;
-                int fontSize = ScaledFontSize(16);
+                float fontSize = ScaledFontSize(16.0f);
                 float outline = m_config.outlineThickness;
 
-                // Cache cardinal widths - only remeasure if font size or outline changed
+                // Cache cardinal widths and height - only remeasure if font size or outline changed
                 if (m_cachedCardinalFontSize != fontSize || m_cachedCardinalOutline != outline) {
                     m_cachedCardinalWidths[0] = m_draw->MeasureText("N", "Segoe UI", fontSize, outline);
                     m_cachedCardinalWidths[1] = m_draw->MeasureText("S", "Segoe UI", fontSize, outline);
                     m_cachedCardinalWidths[2] = m_draw->MeasureText("E", "Segoe UI", fontSize, outline);
                     m_cachedCardinalWidths[3] = m_draw->MeasureText("W", "Segoe UI", fontSize, outline);
+                    m_cachedCardinalTextHeight = m_draw->MeasureTextHeight("Segoe UI", fontSize, outline);
                     m_cachedCardinalFontSize = fontSize;
                     m_cachedCardinalOutline = outline;
                 }
@@ -3212,8 +3222,8 @@ namespace D3D11ESP {
                 float eWidth = m_cachedCardinalWidths[2];
                 float wWidth = m_cachedCardinalWidths[3];
 
-                // To vertically center text: subtract ~55% of fontSize (accounts for cap height)
-                float centerOffsetY = fontSize * 0.55f;
+                // To vertically center text: use half of measured text height
+                float centerOffsetY = m_cachedCardinalTextHeight * 0.5f;
 
                 // Same offset from edge for all cardinals
                 const float edgePad = 10.0f;
@@ -3347,7 +3357,7 @@ namespace D3D11ESP {
                     char degStr[8];
                     snprintf(degStr, sizeof(degStr), "%d", deg);
 
-                    m_draw->DrawText(degStr, xPos, degreeY, "Segoe UI", ScaledFontSize(14), cfg.degreeColor,
+                    m_draw->DrawText(degStr, xPos, degreeY, "Segoe UI", ScaledFontSize(14.0f), cfg.degreeColor,
                                     m_config.colors.textShadow, m_config.outlineThickness,
                                     MinimalD3D11::TextAlign::Center);
                 }
@@ -3369,7 +3379,7 @@ namespace D3D11ESP {
                     // Calculate X position
                     float xPos = centerX + (angleDiff / halfFov) * (cfg.width / 2);
 
-                    m_draw->DrawText(cardinals[i], xPos, cardinalY, "Segoe UI", ScaledFontSize(14), cfg.cardinalColor,
+                    m_draw->DrawText(cardinals[i], xPos, cardinalY, "Segoe UI", ScaledFontSize(14.0f), cfg.cardinalColor,
                                     m_config.colors.textShadow, m_config.outlineThickness,
                                     MinimalD3D11::TextAlign::Center);
                 }
@@ -3583,11 +3593,12 @@ namespace D3D11ESP {
                     default: typeColor = cfg.infoColor; break;
                 }
 
-                int alertFontSz = ScaledFontSize(16);
+                float alertFontSz = ScaledFontSize(16.0f);
                 float outline = m_config.outlineThickness;
+                float alertTextH = m_draw->MeasureTextHeight("Segoe UI", alertFontSz, outline);
                 float textWidth = m_draw->MeasureText(alert.message, "Segoe UI", alertFontSz, outline);
                 float boxWidth = (std::min)(textWidth + outline * 2 + cfg.padding * 2 + 8, cfg.maxWidth);  // +8 for left accent bar
-                float boxHeight = (float)alertFontSz + 14.0f;
+                float boxHeight = alertTextH + 14.0f;
 
                 float boxX = centerX - boxWidth / 2;
                 float boxY = y;
@@ -3626,7 +3637,7 @@ namespace D3D11ESP {
                 }
 
                 // Text
-                DrawTextWithOutline(boxX + cfg.padding + 4, boxY + (boxHeight - alertFontSz) / 2,
+                DrawTextWithOutline(boxX + cfg.padding + 4, boxY + (boxHeight - alertTextH) / 2,
                     alert.message, ApplyAlpha(m_config.colors.textPrimary, alert.alpha), false);
 
                 // Space contribution scales with fade - alerts below smoothly move up as this one fades
@@ -3663,7 +3674,7 @@ namespace D3D11ESP {
                 // Killer name
                 MinimalD3D11::Color killerColor = entry.isSelfKill ? cfg.selfKillColor : cfg.killerColor;
                 DrawTextWithOutline(textX, y + 4, entry.killerName, ApplyAlpha(killerColor, alpha), false);
-                textX += m_draw->MeasureText(entry.killerName, "Segoe UI", ScaledFontSize(16), m_config.outlineThickness) + 10;
+                textX += m_draw->MeasureText(entry.killerName, "Segoe UI", ScaledFontSize(16.0f), m_config.outlineThickness) + 10;
 
                 // Weapon
                 if (entry.weaponName[0] != '\0') {
@@ -3674,7 +3685,7 @@ namespace D3D11ESP {
                         snprintf(weaponText, sizeof(weaponText), "[%s]", entry.weaponName);
                     }
                     DrawTextWithOutline(textX, y + 4, weaponText, ApplyAlpha(cfg.weaponColor, alpha), false);
-                    textX += m_draw->MeasureText(weaponText, "Segoe UI", ScaledFontSize(16), m_config.outlineThickness) + 10;
+                    textX += m_draw->MeasureText(weaponText, "Segoe UI", ScaledFontSize(16.0f), m_config.outlineThickness) + 10;
                 }
 
                 // Victim name
@@ -3862,13 +3873,13 @@ namespace D3D11ESP {
             MinimalD3D11::TextAlign align = centered ? MinimalD3D11::TextAlign::Center : MinimalD3D11::TextAlign::Left;
 
             if (!m_config.drawOutlines) {
-                m_draw->DrawText(text, x, y, "Segoe UI", ScaledFontSize(16), color,
+                m_draw->DrawText(text, x, y, "Segoe UI", ScaledFontSize(16.0f), color,
                                 MinimalD3D11::Color(0, 0, 0, 0), 0.0f, align);
                 return;
             }
 
             // Use library's outline support
-            m_draw->DrawText(text, x, y, "Segoe UI", ScaledFontSize(16), color,
+            m_draw->DrawText(text, x, y, "Segoe UI", ScaledFontSize(16.0f), color,
                             m_config.colors.textShadow, m_config.outlineThickness, align);
         }
 

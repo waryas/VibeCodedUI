@@ -330,7 +330,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
     g_draw->Init(g_device, g_ctx, g_swap);
     g_draw->SetTextAntialiasing(false);
     g_draw->SetShapeAntialiasing(true);
-
+    g_draw->SetTextPixelSnapping(false);
     // Initialize GUI
     g_gui.Init(g_draw, g_hwnd);
     D3D11GUI::Skin skin = D3D11GUI::CreateDarkSkin();
@@ -761,22 +761,22 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
                     // Metrics/Font sizes
                     if (g_gui.BeginTabItem("Metrics")) {
                         g_gui.Label("Font Sizes:");
-                        if (g_gui.SliderInt("Title Font", &g_editSkin.titleFontSize, 10, 20)) {
+                        if (g_gui.SliderFloat("Title Font", &g_editSkin.titleFontSize, 10.0f, 20.0f)) {
                             g_gui.SetSkin(g_editSkin);
                         }
-                        if (g_gui.SliderInt("Button Font", &g_editSkin.buttonFontSize, 10, 20)) {
+                        if (g_gui.SliderFloat("Button Font", &g_editSkin.buttonFontSize, 10.0f, 20.0f)) {
                             g_gui.SetSkin(g_editSkin);
                         }
-                        if (g_gui.SliderInt("Widget Font", &g_editSkin.widgetFontSize, 8, 20)) {
+                        if (g_gui.SliderFloat("Widget Font", &g_editSkin.widgetFontSize, 8.0f, 20.0f)) {
                             g_gui.SetSkin(g_editSkin);
                         }
-                        if (g_gui.SliderInt("Editor Font", &g_editSkin.fontSize, 8, 24)) {
+                        if (g_gui.SliderFloat("Editor Font", &g_editSkin.fontSize, 8.0f, 24.0f)) {
                             g_gui.SetSkin(g_editSkin);
                         }
-                        if (g_gui.SliderInt("KeyBind Font", &g_editSkin.keyBindFontSize, 8, 18)) {
+                        if (g_gui.SliderFloat("KeyBind Font", &g_editSkin.keyBindFontSize, 8.0f, 18.0f)) {
                             g_gui.SetSkin(g_editSkin);
                         }
-                        if (g_gui.SliderInt("Progress Font", &g_editSkin.progressBarFontSize, 8, 18)) {
+                        if (g_gui.SliderFloat("Progress Font", &g_editSkin.progressBarFontSize, 8.0f, 18.0f)) {
                             g_gui.SetSkin(g_editSkin);
                         }
 
@@ -890,7 +890,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int)
 
         // Present and sync to compositor refresh rate
         g_swap->Present(0, DXGI_PRESENT_ALLOW_TEARING);
-        DwmFlush();
+        //DwmFlush();
     }
 
     // Cleanup
