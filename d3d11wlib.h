@@ -62,6 +62,47 @@ namespace MinimalD3D11 {
     constexpr float PI_3_2 = 4.71238898038f;  // 3*PI/2
     constexpr float TAU = 6.28318530718f;  // 2*PI
 
+    // ============================================================================
+    // SIN/COS LOOKUP TABLES - Precomputed for common segment counts
+    // Avoids expensive trig calls in hot loops
+    // ============================================================================
+    namespace SinCosLUT {
+        constexpr int MAX_SEGMENTS = 128;
+        // Static lookup tables (thread-local to avoid init races)
+        inline thread_local float s_sin[MAX_SEGMENTS + 1];
+        inline thread_local float s_cos[MAX_SEGMENTS + 1];
+        inline thread_local int s_segments = 0;
+
+        // Initialize table for N segments (TAU/N angle step)
+        inline void Init(int segments) {
+            if (segments == s_segments || segments > MAX_SEGMENTS) return;
+            s_segments = segments;
+            const float step = TAU / segments;
+            for (int i = 0; i <= segments; i++) {
+                s_sin[i] = sinf(i * step);
+                s_cos[i] = cosf(i * step);
+            }
+        }
+    }
+
+    // Quarter-arc lookup (for rounded rects: 0° to 90°)
+    namespace QuarterArcLUT {
+        constexpr int MAX_SEGS = 16;
+        inline thread_local float s_sin[MAX_SEGS + 1];
+        inline thread_local float s_cos[MAX_SEGS + 1];
+        inline thread_local int s_segments = 0;
+
+        inline void Init(int segments) {
+            if (segments == s_segments || segments > MAX_SEGS) return;
+            s_segments = segments;
+            const float step = PI_2 / segments;
+            for (int i = 0; i <= segments; i++) {
+                s_sin[i] = sinf(i * step);
+                s_cos[i] = cosf(i * step);
+            }
+        }
+    }
+
     enum class TextAlign {
         Left,
         Center,
@@ -698,16 +739,16 @@ float4 main(PS_INPUT input) : SV_TARGET {
     float screenScale = length(float2(fwidth(input.uv.x), fwidth(input.uv.y)));
 
     // Map screen scale to sigmoid steepness (k):
-    //   screenScale ~0.01 (large text) -> k=6 (soft, smooth edges)
-    //   screenScale ~0.1+ (small text) -> k=14 (sharp, crisp edges)
-    float k = lerp(6.0, 14.0, saturate(screenScale * 10.0));
+    //   screenScale ~0.01 (large text) -> k=10 (moderately sharp)
+    //   screenScale ~0.1+ (small text) -> k=22 (very sharp, crisp edges)
+    float k = lerp(10.0, 22.0, saturate(screenScale * 10.0));
 
     float a = alphas.g;
     float sharpened = 1.0 / (1.0 + exp(-k * (a - 0.5)));
 
-    // Adaptive blend: large text blends more original AA, small text uses more sharpening
-    float blendAmount = lerp(0.5, 0.25, saturate(screenScale * 10.0));
-    float edgeBlend = smoothstep(0.0, 0.2, a) * smoothstep(1.0, 0.8, a);
+    // Adaptive blend: large text blends some original AA at edges, small text mostly sharpened
+    float blendAmount = lerp(0.3, 0.1, saturate(screenScale * 10.0));
+    float edgeBlend = smoothstep(0.0, 0.15, a) * smoothstep(1.0, 0.85, a);
     float textAlpha = lerp(sharpened, a, edgeBlend * blendAmount);
 
     // Adaptive outline strength: proportional to font size
@@ -1151,10 +1192,12 @@ float4 main(PS_INPUT input) : SV_TARGET {
         SIZE size;
         GetTextExtentPoint32W(hdc, chBuf, chLen, &size);
 
-        // Simple approach: use GDI's reported size plus padding for outline
+        // Calculate render size with outline padding + small safety margin for edge clipping
         int outlinePadding = (int)(actualOutline * supersample + 0.5f);
-        int renderWidth = size.cx + outlinePadding * 2;
-        int renderHeight = size.cy + outlinePadding * 2;
+        int safetyMargin = supersample;  // 1px at final resolution
+
+        int renderWidth = size.cx + outlinePadding * 2 + safetyMargin;
+        int renderHeight = size.cy + outlinePadding * 2 + safetyMargin;
 
         // Create bitmap
         BITMAPINFO bmi = {};
@@ -1173,7 +1216,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
         SetTextColor(hdc, RGB(255, 255, 255));
         SetTextAlign(hdc, TA_LEFT | TA_TOP);
 
-        // Render glyph centered with outline padding
+        // Render glyph with outline padding
         int renderX = outlinePadding;
         int renderY = outlinePadding;
         TextOutW(hdc, renderX, renderY, chBuf, chLen);
@@ -1459,16 +1502,16 @@ float4 main(PS_INPUT input) : SV_TARGET {
         glyph.width = (float)glyphWidth;
         glyph.height = (float)glyphHeight;
 
-        // Simple metrics that work correctly:
-        // bearingX: always negative outline thickness (bitmap starts left of cursor)
-        // bearingY: baseline to top of bitmap
-        // advanceX: full width of rendered bitmap (don't subtract outline padding to prevent overlap)
+        // Glyph positioning metrics:
         // Note: key.outlineThickness is stored as value*4, convert back to actual pixels
         float actualOutlinePixels = key.outlineThickness * 0.25f;
 
+        // bearingX: negative outline thickness (bitmap starts left of cursor)
         glyph.bearingX = -actualOutlinePixels;
         glyph.bearingY = (float)tm.tmAscent + actualOutlinePixels;
-        glyph.advanceX = (float)glyphWidth;  // Use full width for normal chars
+
+        // advanceX: use bitmap width for proper spacing
+        glyph.advanceX = (float)glyphWidth;
 
         m_atlas.glyphs[key] = glyph;
         GlyphInfo* result = &m_atlas.glyphs[key];
@@ -1639,7 +1682,9 @@ float4 main(PS_INPUT input) : SV_TARGET {
         FrameContext& frame = m_frames[m_currentFrame];
         uint32_t c = color.Pack();
         uint32_t params = PACK_PARAMS(0);
-        const float angleStep = TAU / segments;
+
+        // Initialize lookup table (cached if same segment count)
+        SinCosLUT::Init(segments);
 
         if (m_shapeAA) {
             // AA circle: solid core + thin 1px AA fringe at edge
@@ -1650,13 +1695,14 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 // Very small circle - just draw with edge AA
                 if (frame.writeOffset + segments * 3 > MAX_VERTICES) return;
                 UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+                float cos0 = 1.0f, sin0 = 0.0f;
                 for (int i = 0; i < segments; i++) {
-                    float a0 = i * angleStep;
-                    float a1 = (i + 1) * angleStep;
+                    float cos1 = SinCosLUT::s_cos[i + 1], sin1 = SinCosLUT::s_sin[i + 1];
                     v[0] = { x, y, 0.0f, 1.0f, c, 0, params };
-                    v[1] = { x + cosf(a0) * radius, y + sinf(a0) * radius, 1.0f, 1.0f, c, 0, params };
-                    v[2] = { x + cosf(a1) * radius, y + sinf(a1) * radius, 1.0f, 1.0f, c, 0, params };
+                    v[1] = { x + cos0 * radius, y + sin0 * radius, 1.0f, 1.0f, c, 0, params };
+                    v[2] = { x + cos1 * radius, y + sin1 * radius, 1.0f, 1.0f, c, 0, params };
                     v += 3;
+                    cos0 = cos1; sin0 = sin1;
                 }
                 frame.writeOffset += segments * 3;
                 return;
@@ -1665,12 +1711,10 @@ float4 main(PS_INPUT input) : SV_TARGET {
             // Solid inner circle + AA fringe ring
             if (frame.writeOffset + segments * 9 > MAX_VERTICES) return;
             UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+            float cos0 = 1.0f, sin0 = 0.0f;
 
             for (int i = 0; i < segments; i++) {
-                float a0 = i * angleStep;
-                float a1 = (i + 1) * angleStep;
-                float cos0 = cosf(a0), sin0 = sinf(a0);
-                float cos1 = cosf(a1), sin1 = sinf(a1);
+                float cos1 = SinCosLUT::s_cos[i + 1], sin1 = SinCosLUT::s_sin[i + 1];
 
                 // Solid inner triangle (no AA)
                 v[0] = { x, y, 0.0f, 0.0f, c, 0, params };
@@ -1687,6 +1731,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v[8] = { x + cos1 * radius, y + sin1 * radius, 1.0f, 1.0f, c, 0, params };
 
                 v += 9;
+                cos0 = cos1; sin0 = sin1;
             }
             frame.writeOffset += segments * 9;
         }
@@ -1694,13 +1739,14 @@ float4 main(PS_INPUT input) : SV_TARGET {
             // No AA - simple triangle fan
             if (frame.writeOffset + segments * 3 > MAX_VERTICES) return;
             UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+            float cos0 = 1.0f, sin0 = 0.0f;
             for (int i = 0; i < segments; i++) {
-                float a0 = i * angleStep;
-                float a1 = (i + 1) * angleStep;
+                float cos1 = SinCosLUT::s_cos[i + 1], sin1 = SinCosLUT::s_sin[i + 1];
                 v[0] = { x, y, 0.0f, 0.0f, c, 0, params };
-                v[1] = { x + cosf(a0) * radius, y + sinf(a0) * radius, 0.0f, 0.0f, c, 0, params };
-                v[2] = { x + cosf(a1) * radius, y + sinf(a1) * radius, 0.0f, 0.0f, c, 0, params };
+                v[1] = { x + cos0 * radius, y + sin0 * radius, 0.0f, 0.0f, c, 0, params };
+                v[2] = { x + cos1 * radius, y + sin1 * radius, 0.0f, 0.0f, c, 0, params };
                 v += 3;
+                cos0 = cos1; sin0 = sin1;
             }
             frame.writeOffset += segments * 3;
         }
@@ -1716,12 +1762,13 @@ float4 main(PS_INPUT input) : SV_TARGET {
         FrameContext& frame = m_frames[m_currentFrame];
         uint32_t c = color.Pack();
         uint32_t params = PACK_PARAMS(0);
-        const float angleStep = TAU / segments;
         float aaFlag = m_shapeAA ? 1.0f : 0.0f;
+
+        // Initialize lookup table (cached if same segment count)
+        SinCosLUT::Init(segments);
 
         if (m_shapeAA && thickness > 1.5f) {
             // Coverage-based AA for thick outlines: solid core + AA fringes
-            // Three layers: inner AA strip + solid middle ring + outer AA strip
             if (frame.writeOffset + segments * 18 > MAX_VERTICES) return;
 
             const float aaBorder = 1.0f;
@@ -1732,14 +1779,11 @@ float4 main(PS_INPUT input) : SV_TARGET {
             const float solidDist = 0.0f;
 
             UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+            float cos0 = 1.0f, sin0 = 0.0f;
 
             for (int i = 0; i < segments; i++) {
-                float a0 = i * angleStep;
-                float a1 = (i + 1) * angleStep;
-                float cos0 = cosf(a0), sin0 = sinf(a0);
-                float cos1 = cosf(a1), sin1 = sinf(a1);
+                float cos1 = SinCosLUT::s_cos[i + 1], sin1 = SinCosLUT::s_sin[i + 1];
 
-                // Calculate all radii positions
                 float x0ia = x + cos0 * innerAARadius, y0ia = y + sin0 * innerAARadius;
                 float x1ia = x + cos1 * innerAARadius, y1ia = y + sin1 * innerAARadius;
                 float x0i = x + cos0 * innerRadius, y0i = y + sin0 * innerRadius;
@@ -1749,7 +1793,6 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 float x0oa = x + cos0 * outerAARadius, y0oa = y + sin0 * outerAARadius;
                 float x1oa = x + cos1 * outerAARadius, y1oa = y + sin1 * outerAARadius;
 
-                // Inner AA strip - fades from transparent to solid
                 v[0] = { x0ia, y0ia, 1.0f, aaFlag, c, 0, params };
                 v[1] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
                 v[2] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
@@ -1757,7 +1800,6 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v[4] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
                 v[5] = { x1ia, y1ia, 1.0f, aaFlag, c, 0, params };
 
-                // Solid middle ring
                 v[6] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
                 v[7] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
                 v[8] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
@@ -1765,7 +1807,6 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v[10] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
                 v[11] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
 
-                // Outer AA strip - fades from solid to transparent
                 v[12] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
                 v[13] = { x0oa, y0oa, 1.0f, aaFlag, c, 0, params };
                 v[14] = { x1oa, y1oa, 1.0f, aaFlag, c, 0, params };
@@ -1774,34 +1815,29 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v[17] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
 
                 v += 18;
+                cos0 = cos1; sin0 = sin1;
             }
             frame.writeOffset += segments * 18;
         }
         else if (m_shapeAA) {
-            // Thin outline AA: use same 3-strip approach as thick outlines for smooth gradient edges
-            // This gives proper gradient from solid center to transparent edges (smooth/round look)
+            // Thin outline AA
             if (frame.writeOffset + segments * 18 > MAX_VERTICES) return;
 
-            // For thin outlines, use minimum 1px core + 0.75px AA fringe on each side
             const float aaBorder = 0.75f;
             float halfCore = thickness * 0.5f;
             float halfOuter = halfCore + aaBorder;
-
-            const float innerAARadius = radius - halfOuter;   // Innermost edge (transparent)
-            const float innerRadius = radius - halfCore;       // Inner solid edge
-            const float outerRadius = radius + halfCore;       // Outer solid edge
-            const float outerAARadius = radius + halfOuter;   // Outermost edge (transparent)
+            const float innerAARadius = radius - halfOuter;
+            const float innerRadius = radius - halfCore;
+            const float outerRadius = radius + halfCore;
+            const float outerAARadius = radius + halfOuter;
             const float solidDist = 0.0f;
 
             UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+            float cos0 = 1.0f, sin0 = 0.0f;
 
             for (int i = 0; i < segments; i++) {
-                float a0 = i * angleStep;
-                float a1 = (i + 1) * angleStep;
-                float cos0 = cosf(a0), sin0 = sinf(a0);
-                float cos1 = cosf(a1), sin1 = sinf(a1);
+                float cos1 = SinCosLUT::s_cos[i + 1], sin1 = SinCosLUT::s_sin[i + 1];
 
-                // Calculate all 4 radii positions for this segment
                 float x0ia = x + cos0 * innerAARadius, y0ia = y + sin0 * innerAARadius;
                 float x1ia = x + cos1 * innerAARadius, y1ia = y + sin1 * innerAARadius;
                 float x0i = x + cos0 * innerRadius, y0i = y + sin0 * innerRadius;
@@ -1811,7 +1847,6 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 float x0oa = x + cos0 * outerAARadius, y0oa = y + sin0 * outerAARadius;
                 float x1oa = x + cos1 * outerAARadius, y1oa = y + sin1 * outerAARadius;
 
-                // Inner AA strip - fades from transparent to solid
                 v[0] = { x0ia, y0ia, 1.0f, aaFlag, c, 0, params };
                 v[1] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
                 v[2] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
@@ -1819,7 +1854,6 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v[4] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
                 v[5] = { x1ia, y1ia, 1.0f, aaFlag, c, 0, params };
 
-                // Solid middle ring
                 v[6] = { x0i, y0i, solidDist, aaFlag, c, 0, params };
                 v[7] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
                 v[8] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
@@ -1827,7 +1861,6 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v[10] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
                 v[11] = { x1i, y1i, solidDist, aaFlag, c, 0, params };
 
-                // Outer AA strip - fades from solid to transparent
                 v[12] = { x0o, y0o, solidDist, aaFlag, c, 0, params };
                 v[13] = { x0oa, y0oa, 1.0f, aaFlag, c, 0, params };
                 v[14] = { x1oa, y1oa, 1.0f, aaFlag, c, 0, params };
@@ -1836,6 +1869,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v[17] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
 
                 v += 18;
+                cos0 = cos1; sin0 = sin1;
             }
             frame.writeOffset += segments * 18;
         }
@@ -1846,21 +1880,15 @@ float4 main(PS_INPUT input) : SV_TARGET {
             const float innerRadius = radius - thickness * 0.5f;
             const float outerRadius = radius + thickness * 0.5f;
             UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+            float cos0 = 1.0f, sin0 = 0.0f;
 
             for (int i = 0; i < segments; i++) {
-                float a0 = i * angleStep;
-                float a1 = (i + 1) * angleStep;
-                float cos0 = cosf(a0), sin0 = sinf(a0);
-                float cos1 = cosf(a1), sin1 = sinf(a1);
+                float cos1 = SinCosLUT::s_cos[i + 1], sin1 = SinCosLUT::s_sin[i + 1];
 
-                float x0i = x + cos0 * innerRadius;
-                float y0i = y + sin0 * innerRadius;
-                float x1i = x + cos1 * innerRadius;
-                float y1i = y + sin1 * innerRadius;
-                float x0o = x + cos0 * outerRadius;
-                float y0o = y + sin0 * outerRadius;
-                float x1o = x + cos1 * outerRadius;
-                float y1o = y + sin1 * outerRadius;
+                float x0i = x + cos0 * innerRadius, y0i = y + sin0 * innerRadius;
+                float x1i = x + cos1 * innerRadius, y1i = y + sin1 * innerRadius;
+                float x0o = x + cos0 * outerRadius, y0o = y + sin0 * outerRadius;
+                float x1o = x + cos1 * outerRadius, y1o = y + sin1 * outerRadius;
 
                 v[0] = { x0i, y0i, 1.0f, 0.0f, c, 0, params };
                 v[1] = { x0o, y0o, 1.0f, 0.0f, c, 0, params };
@@ -1869,6 +1897,7 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v[4] = { x1o, y1o, 1.0f, 0.0f, c, 0, params };
                 v[5] = { x1i, y1i, 1.0f, 0.0f, c, 0, params };
                 v += 6;
+                cos0 = cos1; sin0 = sin1;
             }
             frame.writeOffset += segments * 6;
         }
@@ -2127,56 +2156,76 @@ float4 main(PS_INPUT input) : SV_TARGET {
         v[5] = { x + w - radius, y + h - radius, 0, aaFlag, c, 0, params };
         frame.writeOffset += 6;
 
-        // 6. Draw 4 corner arcs with SDF AA
+        // 6. Draw 4 corner arcs with SDF AA (using QuarterArcLUT for sin/cos)
         const int cornerSegments = 8;
-        const float angleStep = PI_2 / cornerSegments;
+        QuarterArcLUT::Init(cornerSegments);
 
-        // Top-left corner
+        // Top-left corner (180°-270°): rotation c=-cosT, s=-sinT
+        float cx = x + radius, cy = y + radius;
+        float cos0 = -QuarterArcLUT::s_cos[0];
+        float sin0 = -QuarterArcLUT::s_sin[0];
         for (int i = 0; i < cornerSegments; i++) {
             if (frame.writeOffset + 3 > MAX_VERTICES) return;
-            float a0 = PI + i * angleStep;
-            float a1 = PI + (i + 1) * angleStep;
+            float cos1 = -QuarterArcLUT::s_cos[i + 1];
+            float sin1 = -QuarterArcLUT::s_sin[i + 1];
             v = frame.persistentMap + frame.writeOffset;
-            v[0] = { x + radius, y + radius, 0.0f, aaFlag, c, 0, params };
-            v[1] = { x + radius + cosf(a0) * radius, y + radius + sinf(a0) * radius, 1.0f, aaFlag, c, 0, params };
-            v[2] = { x + radius + cosf(a1) * radius, y + radius + sinf(a1) * radius, 1.0f, aaFlag, c, 0, params };
+            v[0] = { cx, cy, 0.0f, aaFlag, c, 0, params };
+            v[1] = { cx + cos0 * radius, cy + sin0 * radius, 1.0f, aaFlag, c, 0, params };
+            v[2] = { cx + cos1 * radius, cy + sin1 * radius, 1.0f, aaFlag, c, 0, params };
             frame.writeOffset += 3;
+            cos0 = cos1;
+            sin0 = sin1;
         }
 
-        // Top-right corner
+        // Top-right corner (270°-360°): rotation c=sinT, s=-cosT
+        cx = x + w - radius; cy = y + radius;
+        cos0 = QuarterArcLUT::s_sin[0];
+        sin0 = -QuarterArcLUT::s_cos[0];
         for (int i = 0; i < cornerSegments; i++) {
             if (frame.writeOffset + 3 > MAX_VERTICES) return;
-            float a0 = PI_3_2 + i * angleStep;
-            float a1 = PI_3_2 + (i + 1) * angleStep;
+            float cos1 = QuarterArcLUT::s_sin[i + 1];
+            float sin1 = -QuarterArcLUT::s_cos[i + 1];
             v = frame.persistentMap + frame.writeOffset;
-            v[0] = { x + w - radius, y + radius, 0.0f, aaFlag, c, 0, params };
-            v[1] = { x + w - radius + cosf(a0) * radius, y + radius + sinf(a0) * radius, 1.0f, aaFlag, c, 0, params };
-            v[2] = { x + w - radius + cosf(a1) * radius, y + radius + sinf(a1) * radius, 1.0f, aaFlag, c, 0, params };
+            v[0] = { cx, cy, 0.0f, aaFlag, c, 0, params };
+            v[1] = { cx + cos0 * radius, cy + sin0 * radius, 1.0f, aaFlag, c, 0, params };
+            v[2] = { cx + cos1 * radius, cy + sin1 * radius, 1.0f, aaFlag, c, 0, params };
             frame.writeOffset += 3;
+            cos0 = cos1;
+            sin0 = sin1;
         }
 
-        // Bottom-right corner
+        // Bottom-right corner (0°-90°): direct c=cosT, s=sinT
+        cx = x + w - radius; cy = y + h - radius;
+        cos0 = QuarterArcLUT::s_cos[0];
+        sin0 = QuarterArcLUT::s_sin[0];
         for (int i = 0; i < cornerSegments; i++) {
             if (frame.writeOffset + 3 > MAX_VERTICES) return;
-            float a0 = i * angleStep;
-            float a1 = (i + 1) * angleStep;
+            float cos1 = QuarterArcLUT::s_cos[i + 1];
+            float sin1 = QuarterArcLUT::s_sin[i + 1];
             v = frame.persistentMap + frame.writeOffset;
-            v[0] = { x + w - radius, y + h - radius, 0.0f, aaFlag, c, 0, params };
-            v[1] = { x + w - radius + cosf(a0) * radius, y + h - radius + sinf(a0) * radius, 1.0f, aaFlag, c, 0, params };
-            v[2] = { x + w - radius + cosf(a1) * radius, y + h - radius + sinf(a1) * radius, 1.0f, aaFlag, c, 0, params };
+            v[0] = { cx, cy, 0.0f, aaFlag, c, 0, params };
+            v[1] = { cx + cos0 * radius, cy + sin0 * radius, 1.0f, aaFlag, c, 0, params };
+            v[2] = { cx + cos1 * radius, cy + sin1 * radius, 1.0f, aaFlag, c, 0, params };
             frame.writeOffset += 3;
+            cos0 = cos1;
+            sin0 = sin1;
         }
 
-        // Bottom-left corner
+        // Bottom-left corner (90°-180°): rotation c=-sinT, s=cosT
+        cx = x + radius; cy = y + h - radius;
+        cos0 = -QuarterArcLUT::s_sin[0];
+        sin0 = QuarterArcLUT::s_cos[0];
         for (int i = 0; i < cornerSegments; i++) {
             if (frame.writeOffset + 3 > MAX_VERTICES) return;
-            float a0 = PI_2 + i * angleStep;
-            float a1 = PI_2 + (i + 1) * angleStep;
+            float cos1 = -QuarterArcLUT::s_sin[i + 1];
+            float sin1 = QuarterArcLUT::s_cos[i + 1];
             v = frame.persistentMap + frame.writeOffset;
-            v[0] = { x + radius, y + h - radius, 0.0f, aaFlag, c, 0, params };
-            v[1] = { x + radius + cosf(a0) * radius, y + h - radius + sinf(a0) * radius, 1.0f, aaFlag, c, 0, params };
-            v[2] = { x + radius + cosf(a1) * radius, y + h - radius + sinf(a1) * radius, 1.0f, aaFlag, c, 0, params };
+            v[0] = { cx, cy, 0.0f, aaFlag, c, 0, params };
+            v[1] = { cx + cos0 * radius, cy + sin0 * radius, 1.0f, aaFlag, c, 0, params };
+            v[2] = { cx + cos1 * radius, cy + sin1 * radius, 1.0f, aaFlag, c, 0, params };
             frame.writeOffset += 3;
+            cos0 = cos1;
+            sin0 = sin1;
         }
     }
 
@@ -2184,47 +2233,367 @@ float4 main(PS_INPUT input) : SV_TARGET {
         // Clamp radius
         const float maxRadius = ((w < h) ? w : h) * 0.5f;
         if (radius > maxRadius) radius = maxRadius;
+        if (radius < 0.5f) {
+            DrawRectOutline(x, y, w, h, thickness, color);
+            return;
+        }
 
-        // Adjust for proper arc/line alignment
-        // Arc centerline should be at (radius - thickness/2) so outer edge lands at original radius
-        float arcRadius = radius - thickness * 0.5f;
+        // ImGui-style path approach: generate centerline points, then stroke as thick polyline
+        // with uniform geometry for the entire outline
+        const int arcSegments = 8;  // Segments per corner arc
+        const int maxPoints = 4 * (arcSegments + 1) + 4;  // 4 corners + 4 edge midpoints
+        float pathX[64], pathY[64];
 
-        // Draw 4 straight edges
-        DrawRect(x + radius, y, w - radius * 2, thickness, color); // Top
-        DrawRect(x + radius, y + h - thickness, w - radius * 2, thickness, color); // Bottom
-        DrawRect(x, y + radius, thickness, h - radius * 2, color); // Left
-        DrawRect(x + w - thickness, y + radius, thickness, h - radius * 2, color); // Right
+        float halfThick = thickness * 0.5f;
+        float arcCenterRadius = radius - halfThick;  // Centerline follows this radius from corner
 
-        // Draw 4 corner arcs with adjusted radius
-        const int cornerSegments = 8;
-        DrawArc(x + radius, y + radius, arcRadius, PI, PI_3_2, thickness, color, cornerSegments); // Top-left
-        DrawArc(x + w - radius, y + radius, arcRadius, PI_3_2, TAU, thickness, color, cornerSegments); // Top-right
-        DrawArc(x + w - radius, y + h - radius, arcRadius, 0.0f, PI_2, thickness, color, cornerSegments); // Bottom-right
-        DrawArc(x + radius, y + h - radius, arcRadius, PI_2, PI, thickness, color, cornerSegments); // Bottom-left
+        int n = 0;
+
+        // Initialize quarter-arc lookup table (0° to 90°)
+        QuarterArcLUT::Init(arcSegments);
+
+        // Generate path points using rotated quarter-arc values (avoids trig calls)
+        // Top-left corner arc (180° to 270°): cos = -cosT, sin = -sinT
+        float cx = x + radius, cy = y + radius;
+        for (int i = 0; i <= arcSegments; i++) {
+            pathX[n] = cx + (-QuarterArcLUT::s_cos[i]) * arcCenterRadius;
+            pathY[n] = cy + (-QuarterArcLUT::s_sin[i]) * arcCenterRadius;
+            n++;
+        }
+
+        // Top-right corner arc (270° to 360°): cos = sinT, sin = -cosT
+        cx = x + w - radius; cy = y + radius;
+        for (int i = 0; i <= arcSegments; i++) {
+            pathX[n] = cx + QuarterArcLUT::s_sin[i] * arcCenterRadius;
+            pathY[n] = cy + (-QuarterArcLUT::s_cos[i]) * arcCenterRadius;
+            n++;
+        }
+
+        // Bottom-right corner arc (0° to 90°): cos = cosT, sin = sinT
+        cx = x + w - radius; cy = y + h - radius;
+        for (int i = 0; i <= arcSegments; i++) {
+            pathX[n] = cx + QuarterArcLUT::s_cos[i] * arcCenterRadius;
+            pathY[n] = cy + QuarterArcLUT::s_sin[i] * arcCenterRadius;
+            n++;
+        }
+
+        // Bottom-left corner arc (90° to 180°): cos = -sinT, sin = cosT
+        cx = x + radius; cy = y + h - radius;
+        for (int i = 0; i <= arcSegments; i++) {
+            pathX[n] = cx + (-QuarterArcLUT::s_sin[i]) * arcCenterRadius;
+            pathY[n] = cy + QuarterArcLUT::s_cos[i] * arcCenterRadius;
+            n++;
+        }
+
+        // Precompute normals for each segment
+        float normX[64], normY[64];
+        for (int i = 0; i < n; i++) {
+            int i1 = (i + 1) % n;
+            float dx = pathX[i1] - pathX[i];
+            float dy = pathY[i1] - pathY[i];
+            float len = sqrtf(dx * dx + dy * dy);
+            if (len < 0.001f) { normX[i] = 0; normY[i] = 1; continue; }
+            float rcpLen = 1.0f / len;
+            normX[i] = -dy * rcpLen;  // Perpendicular pointing outward
+            normY[i] = dx * rcpLen;
+        }
+
+        // Compute miter offset at each vertex (average of adjacent edge normals)
+        // This ensures continuous stroke without gaps at joints
+        float miterX[64], miterY[64], miterLen[64];
+        for (int i = 0; i < n; i++) {
+            int prev = (i + n - 1) % n;
+            // Average of previous edge's normal and current edge's normal
+            float avgNx = (normX[prev] + normX[i]) * 0.5f;
+            float avgNy = (normY[prev] + normY[i]) * 0.5f;
+            float avgLen = sqrtf(avgNx * avgNx + avgNy * avgNy);
+            if (avgLen < 0.001f) {
+                miterX[i] = normX[i];
+                miterY[i] = normY[i];
+                miterLen[i] = 1.0f;
+            } else {
+                // Normalize and compute miter length (1/cos(half angle))
+                float rcpAvgLen = 1.0f / avgLen;
+                miterX[i] = avgNx * rcpAvgLen;
+                miterY[i] = avgNy * rcpAvgLen;
+                // Dot product with edge normal gives cos(half angle)
+                float dot = miterX[i] * normX[i] + miterY[i] * normY[i];
+                miterLen[i] = (dot > 0.1f) ? (1.0f / dot) : 10.0f;  // Clamp miter
+                if (miterLen[i] > 3.0f) miterLen[i] = 3.0f;  // Prevent extreme miters
+            }
+        }
+
+        // Draw as thick closed polyline with uniform AA using miter joins
+        FrameContext& frame = m_frames[m_currentFrame];
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(0);
+        float aaFlag = m_shapeAA ? 1.0f : 0.0f;
+
+        if (m_shapeAA && thickness > 1.5f) {
+            // AA thick polyline: solid core + AA fringes using miter vertices
+            const float aaBorder = 1.0f;
+            int vertsNeeded = n * 18;
+            if (frame.writeOffset + vertsNeeded > MAX_VERTICES) return;
+
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < n; i++) {
+                int i1 = (i + 1) % n;
+
+                // Miter offsets for start and end of this segment
+                float m0x = miterX[i] * miterLen[i], m0y = miterY[i] * miterLen[i];
+                float m1x = miterX[i1] * miterLen[i1], m1y = miterY[i1] * miterLen[i1];
+
+                float innerHalf = halfThick;
+                float outerHalf = halfThick + aaBorder;
+
+                float x0 = pathX[i], y0 = pathY[i];
+                float x1 = pathX[i1], y1 = pathY[i1];
+
+                // Inner AA strip (outside of stroke -> inside transition)
+                v[0] = { x0 - m0x * outerHalf, y0 - m0y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[1] = { x0 - m0x * innerHalf, y0 - m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[2] = { x1 - m1x * innerHalf, y1 - m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[3] = { x0 - m0x * outerHalf, y0 - m0y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[4] = { x1 - m1x * innerHalf, y1 - m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[5] = { x1 - m1x * outerHalf, y1 - m1y * outerHalf, 1.0f, aaFlag, c, 0, params };
+
+                // Solid core
+                v[6] = { x0 - m0x * innerHalf, y0 - m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[7] = { x0 + m0x * innerHalf, y0 + m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[8] = { x1 + m1x * innerHalf, y1 + m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[9] = { x0 - m0x * innerHalf, y0 - m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[10] = { x1 + m1x * innerHalf, y1 + m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[11] = { x1 - m1x * innerHalf, y1 - m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+
+                // Outer AA strip (inside of stroke -> outside transition)
+                v[12] = { x0 + m0x * innerHalf, y0 + m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[13] = { x0 + m0x * outerHalf, y0 + m0y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[14] = { x1 + m1x * outerHalf, y1 + m1y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[15] = { x0 + m0x * innerHalf, y0 + m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[16] = { x1 + m1x * outerHalf, y1 + m1y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[17] = { x1 + m1x * innerHalf, y1 + m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+
+                v += 18;
+            }
+            frame.writeOffset += n * 18;
+        }
+        else {
+            // No AA: simple quads with miter joins
+            int vertsNeeded = n * 6;
+            if (frame.writeOffset + vertsNeeded > MAX_VERTICES) return;
+
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < n; i++) {
+                int i1 = (i + 1) % n;
+
+                float m0x = miterX[i] * miterLen[i], m0y = miterY[i] * miterLen[i];
+                float m1x = miterX[i1] * miterLen[i1], m1y = miterY[i1] * miterLen[i1];
+
+                float x0 = pathX[i], y0 = pathY[i];
+                float x1 = pathX[i1], y1 = pathY[i1];
+
+                // Simple quad with miter joins
+                v[0] = { x0 - m0x * halfThick, y0 - m0y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[1] = { x0 + m0x * halfThick, y0 + m0y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[2] = { x1 + m1x * halfThick, y1 + m1y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[3] = { x0 - m0x * halfThick, y0 - m0y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[4] = { x1 + m1x * halfThick, y1 + m1y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[5] = { x1 - m1x * halfThick, y1 - m1y * halfThick, 0.0f, 0.0f, c, 0, params };
+
+                v += 6;
+            }
+            frame.writeOffset += n * 6;
+        }
     }
 
     inline void Context::DrawTriangle(float x0, float y0, float x1, float y1, float x2, float y2, Color color) {
         FrameContext& frame = m_frames[m_currentFrame];
-        if (frame.writeOffset + 3 > MAX_VERTICES) return;
-
-        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
         uint32_t c = color.Pack();
         uint32_t params = PACK_PARAMS(0);
+        float aaFlag = m_shapeAA ? 1.0f : 0.0f;
 
-        // Disable AA for filled triangles - SDF approach doesn't apply here
-        float aaFlag = 0.0f;
+        if (m_shapeAA) {
+            // AA triangle: solid core + 3 edge AA strips
+            // Total: 3 (core) + 6*3 (edge strips) = 21 vertices
+            if (frame.writeOffset + 21 > MAX_VERTICES) return;
 
-        v[0] = { x0, y0, 0, aaFlag, c, 0, params };
-        v[1] = { x1, y1, 0, aaFlag, c, 0, params };
-        v[2] = { x2, y2, 0, aaFlag, c, 0, params };
+            const float aaBorder = 1.0f;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
 
-        frame.writeOffset += 3;
+            // Helper to compute outward normal for an edge
+            auto computeEdgeNormal = [](float ax, float ay, float bx, float by, float cx, float cy,
+                                        float& nx, float& ny) {
+                // Edge direction a->b
+                float dx = bx - ax, dy = by - ay;
+                float len = sqrtf(dx * dx + dy * dy);
+                if (len < 0.0001f) { nx = 0; ny = 0; return; }
+                float rcpLen = 1.0f / len;
+                // Perpendicular (rotate 90 degrees)
+                nx = -dy * rcpLen;
+                ny = dx * rcpLen;
+                // Check if normal points away from opposite vertex c
+                float toC_x = cx - ax, toC_y = cy - ay;
+                float dot = nx * toC_x + ny * toC_y;
+                if (dot > 0) { nx = -nx; ny = -ny; }  // Flip if pointing toward c
+            };
+
+            // Solid core triangle
+            v[0] = { x0, y0, 0.0f, aaFlag, c, 0, params };
+            v[1] = { x1, y1, 0.0f, aaFlag, c, 0, params };
+            v[2] = { x2, y2, 0.0f, aaFlag, c, 0, params };
+            v += 3;
+
+            // Edge 0->1 AA strip (opposite vertex is 2)
+            float n01x, n01y;
+            computeEdgeNormal(x0, y0, x1, y1, x2, y2, n01x, n01y);
+            float x0e = x0 + n01x * aaBorder, y0e = y0 + n01y * aaBorder;
+            float x1e = x1 + n01x * aaBorder, y1e = y1 + n01y * aaBorder;
+            v[0] = { x0, y0, 0.0f, aaFlag, c, 0, params };
+            v[1] = { x1, y1, 0.0f, aaFlag, c, 0, params };
+            v[2] = { x1e, y1e, 1.0f, aaFlag, c, 0, params };
+            v[3] = { x0, y0, 0.0f, aaFlag, c, 0, params };
+            v[4] = { x1e, y1e, 1.0f, aaFlag, c, 0, params };
+            v[5] = { x0e, y0e, 1.0f, aaFlag, c, 0, params };
+            v += 6;
+
+            // Edge 1->2 AA strip (opposite vertex is 0)
+            float n12x, n12y;
+            computeEdgeNormal(x1, y1, x2, y2, x0, y0, n12x, n12y);
+            float x1f = x1 + n12x * aaBorder, y1f = y1 + n12y * aaBorder;
+            float x2e = x2 + n12x * aaBorder, y2e = y2 + n12y * aaBorder;
+            v[0] = { x1, y1, 0.0f, aaFlag, c, 0, params };
+            v[1] = { x2, y2, 0.0f, aaFlag, c, 0, params };
+            v[2] = { x2e, y2e, 1.0f, aaFlag, c, 0, params };
+            v[3] = { x1, y1, 0.0f, aaFlag, c, 0, params };
+            v[4] = { x2e, y2e, 1.0f, aaFlag, c, 0, params };
+            v[5] = { x1f, y1f, 1.0f, aaFlag, c, 0, params };
+            v += 6;
+
+            // Edge 2->0 AA strip (opposite vertex is 1)
+            float n20x, n20y;
+            computeEdgeNormal(x2, y2, x0, y0, x1, y1, n20x, n20y);
+            float x2f = x2 + n20x * aaBorder, y2f = y2 + n20y * aaBorder;
+            float x0f = x0 + n20x * aaBorder, y0f = y0 + n20y * aaBorder;
+            v[0] = { x2, y2, 0.0f, aaFlag, c, 0, params };
+            v[1] = { x0, y0, 0.0f, aaFlag, c, 0, params };
+            v[2] = { x0f, y0f, 1.0f, aaFlag, c, 0, params };
+            v[3] = { x2, y2, 0.0f, aaFlag, c, 0, params };
+            v[4] = { x0f, y0f, 1.0f, aaFlag, c, 0, params };
+            v[5] = { x2f, y2f, 1.0f, aaFlag, c, 0, params };
+
+            frame.writeOffset += 21;
+        }
+        else {
+            // No AA: simple solid triangle
+            if (frame.writeOffset + 3 > MAX_VERTICES) return;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+            v[0] = { x0, y0, 0.0f, 0.0f, c, 0, params };
+            v[1] = { x1, y1, 0.0f, 0.0f, c, 0, params };
+            v[2] = { x2, y2, 0.0f, 0.0f, c, 0, params };
+            frame.writeOffset += 3;
+        }
     }
 
     inline void Context::DrawTriangleOutline(float x0, float y0, float x1, float y1, float x2, float y2, float thickness, Color color) {
-        DrawLine(x0, y0, x1, y1, thickness, color);
-        DrawLine(x1, y1, x2, y2, thickness, color);
-        DrawLine(x2, y2, x0, y0, thickness, color);
+        // Polyline approach with miter joins for uniform appearance
+        const int n = 3;
+        float pathX[3] = { x0, x1, x2 };
+        float pathY[3] = { y0, y1, y2 };
+        float halfThick = thickness * 0.5f;
+
+        // Compute normals for each edge
+        float normX[3], normY[3];
+        for (int i = 0; i < n; i++) {
+            int i1 = (i + 1) % n;
+            float dx = pathX[i1] - pathX[i], dy = pathY[i1] - pathY[i];
+            float len = sqrtf(dx * dx + dy * dy);
+            if (len < 0.001f) { normX[i] = 0; normY[i] = 1; continue; }
+            float rcpLen = 1.0f / len;
+            normX[i] = -dy * rcpLen;
+            normY[i] = dx * rcpLen;
+        }
+
+        // Compute miter vectors at each vertex
+        float miterX[3], miterY[3], miterLen[3];
+        for (int i = 0; i < n; i++) {
+            int prev = (i + n - 1) % n;
+            float avgNx = (normX[prev] + normX[i]) * 0.5f;
+            float avgNy = (normY[prev] + normY[i]) * 0.5f;
+            float avgLen = sqrtf(avgNx * avgNx + avgNy * avgNy);
+            if (avgLen < 0.001f) { miterX[i] = normX[i]; miterY[i] = normY[i]; miterLen[i] = 1.0f; }
+            else {
+                float rcpAvgLen = 1.0f / avgLen;
+                miterX[i] = avgNx * rcpAvgLen;
+                miterY[i] = avgNy * rcpAvgLen;
+                float dot = miterX[i] * normX[i] + miterY[i] * normY[i];
+                miterLen[i] = (dot > 0.1f) ? (1.0f / dot) : 10.0f;
+                if (miterLen[i] > 4.0f) miterLen[i] = 4.0f;
+            }
+        }
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(0);
+        float aaFlag = m_shapeAA ? 1.0f : 0.0f;
+
+        if (m_shapeAA && thickness > 1.5f) {
+            const float aaBorder = 1.0f;
+            if (frame.writeOffset + n * 18 > MAX_VERTICES) return;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < n; i++) {
+                int i1 = (i + 1) % n;
+                float m0x = miterX[i] * miterLen[i], m0y = miterY[i] * miterLen[i];
+                float m1x = miterX[i1] * miterLen[i1], m1y = miterY[i1] * miterLen[i1];
+                float px0 = pathX[i], py0 = pathY[i], px1 = pathX[i1], py1 = pathY[i1];
+                float innerHalf = halfThick, outerHalf = halfThick + aaBorder;
+
+                v[0] = { px0 - m0x * outerHalf, py0 - m0y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[1] = { px0 - m0x * innerHalf, py0 - m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[2] = { px1 - m1x * innerHalf, py1 - m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[3] = { px0 - m0x * outerHalf, py0 - m0y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[4] = { px1 - m1x * innerHalf, py1 - m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[5] = { px1 - m1x * outerHalf, py1 - m1y * outerHalf, 1.0f, aaFlag, c, 0, params };
+
+                v[6] = { px0 - m0x * innerHalf, py0 - m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[7] = { px0 + m0x * innerHalf, py0 + m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[8] = { px1 + m1x * innerHalf, py1 + m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[9] = { px0 - m0x * innerHalf, py0 - m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[10] = { px1 + m1x * innerHalf, py1 + m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[11] = { px1 - m1x * innerHalf, py1 - m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+
+                v[12] = { px0 + m0x * innerHalf, py0 + m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[13] = { px0 + m0x * outerHalf, py0 + m0y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[14] = { px1 + m1x * outerHalf, py1 + m1y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[15] = { px0 + m0x * innerHalf, py0 + m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[16] = { px1 + m1x * outerHalf, py1 + m1y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[17] = { px1 + m1x * innerHalf, py1 + m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v += 18;
+            }
+            frame.writeOffset += n * 18;
+        }
+        else {
+            if (frame.writeOffset + n * 6 > MAX_VERTICES) return;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < n; i++) {
+                int i1 = (i + 1) % n;
+                float m0x = miterX[i] * miterLen[i], m0y = miterY[i] * miterLen[i];
+                float m1x = miterX[i1] * miterLen[i1], m1y = miterY[i1] * miterLen[i1];
+                float px0 = pathX[i], py0 = pathY[i], px1 = pathX[i1], py1 = pathY[i1];
+
+                v[0] = { px0 - m0x * halfThick, py0 - m0y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[1] = { px0 + m0x * halfThick, py0 + m0y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[2] = { px1 + m1x * halfThick, py1 + m1y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[3] = { px0 - m0x * halfThick, py0 - m0y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[4] = { px1 + m1x * halfThick, py1 + m1y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[5] = { px1 - m1x * halfThick, py1 - m1y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v += 6;
+            }
+            frame.writeOffset += n * 6;
+        }
     }
 
     inline void Context::DrawPolygon(float centerX, float centerY, float radius, int sides, Color color) {
@@ -2236,59 +2605,215 @@ float4 main(PS_INPUT input) : SV_TARGET {
         UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
         uint32_t c = color.Pack();
         uint32_t params = PACK_PARAMS(0);
-        const float angleStep = TAU / sides;
         float aaFlag = m_shapeAA ? 1.0f : 0.0f;
 
+        // Use lookup table for sin/cos
+        SinCosLUT::Init(sides);
+        float cos0 = SinCosLUT::s_cos[0];
+        float sin0 = SinCosLUT::s_sin[0];
+
         for (int i = 0; i < sides; i++) {
-            float a0 = i * angleStep;
-            float a1 = (i + 1) * angleStep;
+            float cos1 = SinCosLUT::s_cos[i + 1];
+            float sin1 = SinCosLUT::s_sin[i + 1];
 
             // SDF AA: UV.x = radial distance (0 = center, 1 = edge)
             v[0] = { centerX, centerY, 0.0f, aaFlag, c, 0, params };
-            v[1] = { centerX + cosf(a0) * radius, centerY + sinf(a0) * radius, 1.0f, aaFlag, c, 0, params };
-            v[2] = { centerX + cosf(a1) * radius, centerY + sinf(a1) * radius, 1.0f, aaFlag, c, 0, params };
+            v[1] = { centerX + cos0 * radius, centerY + sin0 * radius, 1.0f, aaFlag, c, 0, params };
+            v[2] = { centerX + cos1 * radius, centerY + sin1 * radius, 1.0f, aaFlag, c, 0, params };
             v += 3;
+
+            cos0 = cos1;
+            sin0 = sin1;
         }
         frame.writeOffset += sides * 3;
     }
 
     inline void Context::DrawPolygonOutline(float centerX, float centerY, float radius, int sides, float thickness, Color color) {
-        if (sides < 3) return;
+        if (sides < 3 || sides > 64) return;
 
-        const float angleStep = TAU / sides;
+        // Generate polygon vertices using SinCosLUT
+        float pathX[64], pathY[64];
+        SinCosLUT::Init(sides);
         for (int i = 0; i < sides; i++) {
-            float a0 = i * angleStep;
-            float a1 = (i + 1) * angleStep;
-            float x0 = centerX + cosf(a0) * radius;
-            float y0 = centerY + sinf(a0) * radius;
-            float x1 = centerX + cosf(a1) * radius;
-            float y1 = centerY + sinf(a1) * radius;
-            DrawLine(x0, y0, x1, y1, thickness, color);
+            pathX[i] = centerX + SinCosLUT::s_cos[i] * radius;
+            pathY[i] = centerY + SinCosLUT::s_sin[i] * radius;
+        }
+
+        float halfThick = thickness * 0.5f;
+
+        // Compute normals for each edge
+        float normX[64], normY[64];
+        for (int i = 0; i < sides; i++) {
+            int i1 = (i + 1) % sides;
+            float dx = pathX[i1] - pathX[i], dy = pathY[i1] - pathY[i];
+            float len = sqrtf(dx * dx + dy * dy);
+            if (len < 0.001f) { normX[i] = 0; normY[i] = 1; continue; }
+            float rcpLen = 1.0f / len;
+            normX[i] = -dy * rcpLen;
+            normY[i] = dx * rcpLen;
+        }
+
+        // Compute miter vectors
+        float miterX[64], miterY[64], miterLen[64];
+        for (int i = 0; i < sides; i++) {
+            int prev = (i + sides - 1) % sides;
+            float avgNx = (normX[prev] + normX[i]) * 0.5f;
+            float avgNy = (normY[prev] + normY[i]) * 0.5f;
+            float avgLen = sqrtf(avgNx * avgNx + avgNy * avgNy);
+            if (avgLen < 0.001f) { miterX[i] = normX[i]; miterY[i] = normY[i]; miterLen[i] = 1.0f; }
+            else {
+                float rcpAvgLen = 1.0f / avgLen;
+                miterX[i] = avgNx * rcpAvgLen;
+                miterY[i] = avgNy * rcpAvgLen;
+                float dot = miterX[i] * normX[i] + miterY[i] * normY[i];
+                miterLen[i] = (dot > 0.1f) ? (1.0f / dot) : 10.0f;
+                if (miterLen[i] > 4.0f) miterLen[i] = 4.0f;
+            }
+        }
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(0);
+        float aaFlag = m_shapeAA ? 1.0f : 0.0f;
+
+        if (m_shapeAA && thickness > 1.5f) {
+            const float aaBorder = 1.0f;
+            if (frame.writeOffset + sides * 18 > MAX_VERTICES) return;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < sides; i++) {
+                int i1 = (i + 1) % sides;
+                float m0x = miterX[i] * miterLen[i], m0y = miterY[i] * miterLen[i];
+                float m1x = miterX[i1] * miterLen[i1], m1y = miterY[i1] * miterLen[i1];
+                float px0 = pathX[i], py0 = pathY[i], px1 = pathX[i1], py1 = pathY[i1];
+                float innerHalf = halfThick, outerHalf = halfThick + aaBorder;
+
+                v[0] = { px0 - m0x * outerHalf, py0 - m0y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[1] = { px0 - m0x * innerHalf, py0 - m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[2] = { px1 - m1x * innerHalf, py1 - m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[3] = { px0 - m0x * outerHalf, py0 - m0y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[4] = { px1 - m1x * innerHalf, py1 - m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[5] = { px1 - m1x * outerHalf, py1 - m1y * outerHalf, 1.0f, aaFlag, c, 0, params };
+
+                v[6] = { px0 - m0x * innerHalf, py0 - m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[7] = { px0 + m0x * innerHalf, py0 + m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[8] = { px1 + m1x * innerHalf, py1 + m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[9] = { px0 - m0x * innerHalf, py0 - m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[10] = { px1 + m1x * innerHalf, py1 + m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[11] = { px1 - m1x * innerHalf, py1 - m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+
+                v[12] = { px0 + m0x * innerHalf, py0 + m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[13] = { px0 + m0x * outerHalf, py0 + m0y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[14] = { px1 + m1x * outerHalf, py1 + m1y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[15] = { px0 + m0x * innerHalf, py0 + m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[16] = { px1 + m1x * outerHalf, py1 + m1y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[17] = { px1 + m1x * innerHalf, py1 + m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v += 18;
+            }
+            frame.writeOffset += sides * 18;
+        }
+        else {
+            if (frame.writeOffset + sides * 6 > MAX_VERTICES) return;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < sides; i++) {
+                int i1 = (i + 1) % sides;
+                float m0x = miterX[i] * miterLen[i], m0y = miterY[i] * miterLen[i];
+                float m1x = miterX[i1] * miterLen[i1], m1y = miterY[i1] * miterLen[i1];
+                float px0 = pathX[i], py0 = pathY[i], px1 = pathX[i1], py1 = pathY[i1];
+
+                v[0] = { px0 - m0x * halfThick, py0 - m0y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[1] = { px0 + m0x * halfThick, py0 + m0y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[2] = { px1 + m1x * halfThick, py1 + m1y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[3] = { px0 - m0x * halfThick, py0 - m0y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[4] = { px1 + m1x * halfThick, py1 + m1y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[5] = { px1 - m1x * halfThick, py1 - m1y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v += 6;
+            }
+            frame.writeOffset += sides * 6;
         }
     }
 
     inline void Context::DrawPie(float x, float y, float radius, float startAngle, float endAngle, Color color, int segments) {
         FrameContext& frame = m_frames[m_currentFrame];
-        if (frame.writeOffset + segments * 3 > MAX_VERTICES) return;
-
-        UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
         uint32_t c = color.Pack();
         uint32_t params = PACK_PARAMS(0);
         const float angleRange = endAngle - startAngle;
         const float angleStep = angleRange / segments;
         float aaFlag = m_shapeAA ? 1.0f : 0.0f;
 
-        for (int i = 0; i < segments; i++) {
-            float a0 = startAngle + i * angleStep;
-            float a1 = startAngle + (i + 1) * angleStep;
+        if (m_shapeAA) {
+            // AA pie: solid wedge + AA strips along the two straight edges
+            // Total: segments * 3 (wedge) + 6 * 2 (edge strips) = segments * 3 + 12 vertices
+            if (frame.writeOffset + segments * 3 + 12 > MAX_VERTICES) return;
 
-            // SDF AA: UV.x = radial distance (0 = center, 1 = edge)
+            const float aaBorder = 1.0f;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            // Draw solid wedge triangles (value reuse: save start, reuse end after loop)
+            float cos0 = cosf(startAngle), sin0 = sinf(startAngle);
+            float startCos = cos0, startSin = sin0;  // Save for AA edge strip
+            for (int i = 0; i < segments; i++) {
+                float a1 = startAngle + (i + 1) * angleStep;
+                float cos1 = cosf(a1), sin1 = sinf(a1);
+
+                // SDF AA: UV.x = radial distance (0 = center, 1 = edge)
+                v[0] = { x, y, 0.0f, aaFlag, c, 0, params };
+                v[1] = { x + cos0 * radius, y + sin0 * radius, 1.0f, aaFlag, c, 0, params };
+                v[2] = { x + cos1 * radius, y + sin1 * radius, 1.0f, aaFlag, c, 0, params };
+                v += 3;
+
+                cos0 = cos1;
+                sin0 = sin1;
+            }
+            // After loop: cos0/sin0 now contain end angle values
+
+            // AA strip along startAngle edge (from center to arc)
+            float startX = x + startCos * radius;
+            float startY = y + startSin * radius;
+            // Normal pointing outside the wedge (rotate startAngle direction by -90 degrees)
+            float n1x = startSin, n1y = -startCos;
             v[0] = { x, y, 0.0f, aaFlag, c, 0, params };
-            v[1] = { x + cosf(a0) * radius, y + sinf(a0) * radius, 1.0f, aaFlag, c, 0, params };
-            v[2] = { x + cosf(a1) * radius, y + sinf(a1) * radius, 1.0f, aaFlag, c, 0, params };
-            v += 3;
+            v[1] = { startX, startY, 0.0f, aaFlag, c, 0, params };
+            v[2] = { startX + n1x * aaBorder, startY + n1y * aaBorder, 1.0f, aaFlag, c, 0, params };
+            v[3] = { x, y, 0.0f, aaFlag, c, 0, params };
+            v[4] = { startX + n1x * aaBorder, startY + n1y * aaBorder, 1.0f, aaFlag, c, 0, params };
+            v[5] = { x + n1x * aaBorder, y + n1y * aaBorder, 1.0f, aaFlag, c, 0, params };
+            v += 6;
+
+            // AA strip along endAngle edge (reuse cos0/sin0 from loop end)
+            float endCos = cos0, endSin = sin0;
+            float endX = x + endCos * radius;
+            float endY = y + endSin * radius;
+            // Normal pointing outside the wedge (rotate endAngle direction by +90 degrees)
+            float n2x = -endSin, n2y = endCos;
+            v[0] = { x, y, 0.0f, aaFlag, c, 0, params };
+            v[1] = { endX, endY, 0.0f, aaFlag, c, 0, params };
+            v[2] = { endX + n2x * aaBorder, endY + n2y * aaBorder, 1.0f, aaFlag, c, 0, params };
+            v[3] = { x, y, 0.0f, aaFlag, c, 0, params };
+            v[4] = { endX + n2x * aaBorder, endY + n2y * aaBorder, 1.0f, aaFlag, c, 0, params };
+            v[5] = { x + n2x * aaBorder, y + n2y * aaBorder, 1.0f, aaFlag, c, 0, params };
+
+            frame.writeOffset += segments * 3 + 12;
         }
-        frame.writeOffset += segments * 3;
+        else {
+            // No AA: simple solid wedge (value reuse optimization)
+            if (frame.writeOffset + segments * 3 > MAX_VERTICES) return;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            float cos0 = cosf(startAngle), sin0 = sinf(startAngle);
+            for (int i = 0; i < segments; i++) {
+                float a1 = startAngle + (i + 1) * angleStep;
+                float cos1 = cosf(a1), sin1 = sinf(a1);
+                v[0] = { x, y, 0.0f, 0.0f, c, 0, params };
+                v[1] = { x + cos0 * radius, y + sin0 * radius, 0.0f, 0.0f, c, 0, params };
+                v[2] = { x + cos1 * radius, y + sin1 * radius, 0.0f, 0.0f, c, 0, params };
+                v += 3;
+                cos0 = cos1;
+                sin0 = sin1;
+            }
+            frame.writeOffset += segments * 3;
+        }
     }
 
     inline void Context::DrawArc(float x, float y, float radius, float startAngle, float endAngle, float thickness, Color color, int segments) {
@@ -2312,10 +2837,10 @@ float4 main(PS_INPUT input) : SV_TARGET {
 
             UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
 
+            // Value reuse optimization: compute cos0/sin0 once, reuse from previous iteration
+            float cos0 = cosf(startAngle), sin0 = sinf(startAngle);
             for (int i = 0; i < segments; i++) {
-                float a0 = startAngle + i * angleStep;
                 float a1 = startAngle + (i + 1) * angleStep;
-                float cos0 = cosf(a0), sin0 = sinf(a0);
                 float cos1 = cosf(a1), sin1 = sinf(a1);
 
                 // Calculate all radii
@@ -2361,21 +2886,22 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v[17] = { x1o, y1o, solidDist, aaFlag, c, 0, params };
 
                 v += 18;
+                cos0 = cos1;
+                sin0 = sin1;
             }
             frame.writeOffset += segments * 18;
         }
         else {
-            // No AA or thin arc: Simple ring without expansion
+            // No AA or thin arc: Simple ring without expansion (value reuse optimization)
             if (frame.writeOffset + segments * 6 > MAX_VERTICES) return;
 
             const float innerRadius = radius - thickness * 0.5f;
             const float outerRadius = radius + thickness * 0.5f;
             UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
 
+            float cos0 = cosf(startAngle), sin0 = sinf(startAngle);
             for (int i = 0; i < segments; i++) {
-                float a0 = startAngle + i * angleStep;
                 float a1 = startAngle + (i + 1) * angleStep;
-                float cos0 = cosf(a0), sin0 = sinf(a0);
                 float cos1 = cosf(a1), sin1 = sinf(a1);
 
                 float x0i = x + cos0 * innerRadius;
@@ -2394,33 +2920,127 @@ float4 main(PS_INPUT input) : SV_TARGET {
                 v[4] = { x1o, y1o, 1.0f, 0.0f, c, 0, params };
                 v[5] = { x1i, y1i, 1.0f, 0.0f, c, 0, params };
                 v += 6;
+
+                cos0 = cos1;
+                sin0 = sin1;
             }
             frame.writeOffset += segments * 6;
         }
     }
 
     inline void Context::DrawBezierCurve(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, float thickness, Color color, int segments) {
-        // Cubic Bezier curve using De Casteljau's algorithm
-        // Pre-calculate reciprocal for optimization (multiply is faster than divide)
+        if (segments > 63) segments = 63;  // Max 64 points
+
+        // Generate bezier curve points
+        float pathX[64], pathY[64];
         const float rcpSegments = 1.0f / segments;
-
-        for (int i = 0; i < segments; i++) {
-            float t0 = i * rcpSegments;
-            float t1 = (i + 1) * rcpSegments;
-
-            // Calculate point at t0
-            float t = t0;
+        for (int i = 0; i <= segments; i++) {
+            float t = i * rcpSegments;
             float inv_t = 1.0f - t;
-            float px0 = inv_t * inv_t * inv_t * x0 + 3 * inv_t * inv_t * t * x1 + 3 * inv_t * t * t * x2 + t * t * t * x3;
-            float py0 = inv_t * inv_t * inv_t * y0 + 3 * inv_t * inv_t * t * y1 + 3 * inv_t * t * t * y2 + t * t * t * y3;
+            pathX[i] = inv_t * inv_t * inv_t * x0 + 3 * inv_t * inv_t * t * x1 + 3 * inv_t * t * t * x2 + t * t * t * x3;
+            pathY[i] = inv_t * inv_t * inv_t * y0 + 3 * inv_t * inv_t * t * y1 + 3 * inv_t * t * t * y2 + t * t * t * y3;
+        }
 
-            // Calculate point at t1
-            t = t1;
-            inv_t = 1.0f - t;
-            float px1 = inv_t * inv_t * inv_t * x0 + 3 * inv_t * inv_t * t * x1 + 3 * inv_t * t * t * x2 + t * t * t * x3;
-            float py1 = inv_t * inv_t * inv_t * y0 + 3 * inv_t * inv_t * t * y1 + 3 * inv_t * t * t * y2 + t * t * t * y3;
+        int n = segments + 1;  // Number of points
+        float halfThick = thickness * 0.5f;
 
-            DrawLine(px0, py0, px1, py1, thickness, color);
+        // Compute normals for each segment
+        float normX[64], normY[64];
+        for (int i = 0; i < segments; i++) {
+            float dx = pathX[i + 1] - pathX[i], dy = pathY[i + 1] - pathY[i];
+            float len = sqrtf(dx * dx + dy * dy);
+            if (len < 0.001f) { normX[i] = 0; normY[i] = 1; continue; }
+            float rcpLen = 1.0f / len;
+            normX[i] = -dy * rcpLen;
+            normY[i] = dx * rcpLen;
+        }
+
+        // Compute miter vectors (open polyline: endpoints use edge normal directly)
+        float miterX[64], miterY[64], miterLen[64];
+        for (int i = 0; i < n; i++) {
+            if (i == 0) {
+                // First point: use first segment's normal
+                miterX[i] = normX[0]; miterY[i] = normY[0]; miterLen[i] = 1.0f;
+            } else if (i == n - 1) {
+                // Last point: use last segment's normal
+                miterX[i] = normX[segments - 1]; miterY[i] = normY[segments - 1]; miterLen[i] = 1.0f;
+            } else {
+                // Interior: average adjacent normals
+                float avgNx = (normX[i - 1] + normX[i]) * 0.5f;
+                float avgNy = (normY[i - 1] + normY[i]) * 0.5f;
+                float avgLen = sqrtf(avgNx * avgNx + avgNy * avgNy);
+                if (avgLen < 0.001f) { miterX[i] = normX[i]; miterY[i] = normY[i]; miterLen[i] = 1.0f; }
+                else {
+                    float rcpAvgLen = 1.0f / avgLen;
+                    miterX[i] = avgNx * rcpAvgLen;
+                    miterY[i] = avgNy * rcpAvgLen;
+                    float dot = miterX[i] * normX[i] + miterY[i] * normY[i];
+                    miterLen[i] = (dot > 0.1f) ? (1.0f / dot) : 10.0f;
+                    if (miterLen[i] > 4.0f) miterLen[i] = 4.0f;
+                }
+            }
+        }
+
+        FrameContext& frame = m_frames[m_currentFrame];
+        uint32_t c = color.Pack();
+        uint32_t params = PACK_PARAMS(0);
+        float aaFlag = m_shapeAA ? 1.0f : 0.0f;
+
+        if (m_shapeAA && thickness > 1.5f) {
+            const float aaBorder = 1.0f;
+            if (frame.writeOffset + segments * 18 > MAX_VERTICES) return;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < segments; i++) {
+                int i1 = i + 1;
+                float m0x = miterX[i] * miterLen[i], m0y = miterY[i] * miterLen[i];
+                float m1x = miterX[i1] * miterLen[i1], m1y = miterY[i1] * miterLen[i1];
+                float px0 = pathX[i], py0 = pathY[i], px1 = pathX[i1], py1 = pathY[i1];
+                float innerHalf = halfThick, outerHalf = halfThick + aaBorder;
+
+                v[0] = { px0 - m0x * outerHalf, py0 - m0y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[1] = { px0 - m0x * innerHalf, py0 - m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[2] = { px1 - m1x * innerHalf, py1 - m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[3] = { px0 - m0x * outerHalf, py0 - m0y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[4] = { px1 - m1x * innerHalf, py1 - m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[5] = { px1 - m1x * outerHalf, py1 - m1y * outerHalf, 1.0f, aaFlag, c, 0, params };
+
+                v[6] = { px0 - m0x * innerHalf, py0 - m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[7] = { px0 + m0x * innerHalf, py0 + m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[8] = { px1 + m1x * innerHalf, py1 + m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[9] = { px0 - m0x * innerHalf, py0 - m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[10] = { px1 + m1x * innerHalf, py1 + m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[11] = { px1 - m1x * innerHalf, py1 - m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+
+                v[12] = { px0 + m0x * innerHalf, py0 + m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[13] = { px0 + m0x * outerHalf, py0 + m0y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[14] = { px1 + m1x * outerHalf, py1 + m1y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[15] = { px0 + m0x * innerHalf, py0 + m0y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v[16] = { px1 + m1x * outerHalf, py1 + m1y * outerHalf, 1.0f, aaFlag, c, 0, params };
+                v[17] = { px1 + m1x * innerHalf, py1 + m1y * innerHalf, 0.0f, aaFlag, c, 0, params };
+                v += 18;
+            }
+            frame.writeOffset += segments * 18;
+        }
+        else {
+            if (frame.writeOffset + segments * 6 > MAX_VERTICES) return;
+            UnifiedVertex* v = frame.persistentMap + frame.writeOffset;
+
+            for (int i = 0; i < segments; i++) {
+                int i1 = i + 1;
+                float m0x = miterX[i] * miterLen[i], m0y = miterY[i] * miterLen[i];
+                float m1x = miterX[i1] * miterLen[i1], m1y = miterY[i1] * miterLen[i1];
+                float px0 = pathX[i], py0 = pathY[i], px1 = pathX[i1], py1 = pathY[i1];
+
+                v[0] = { px0 - m0x * halfThick, py0 - m0y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[1] = { px0 + m0x * halfThick, py0 + m0y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[2] = { px1 + m1x * halfThick, py1 + m1y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[3] = { px0 - m0x * halfThick, py0 - m0y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[4] = { px1 + m1x * halfThick, py1 + m1y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v[5] = { px1 - m1x * halfThick, py1 - m1y * halfThick, 0.0f, 0.0f, c, 0, params };
+                v += 6;
+            }
+            frame.writeOffset += segments * 6;
         }
     }
 
@@ -3278,4 +3898,4 @@ float4 main(PS_INPUT input) : SV_TARGET {
 } // namespace MinimalD3D11
 
 
-inline MinimalD3D11::Context* g_draw;
+inline MinimalD3D11::Context *g_draw;
